@@ -259,9 +259,15 @@ export default function MolinoScrap({ user }) {
       setError('Selecciona un tipo de residuo.')
       return
     }
-    if (!weightIsValid) {
-      setError(`El peso bruto debe ser mayor que la tara del bin (${formatKg(tare)}).`)
+    if (!Number.isFinite(grossWeight) || grossWeight <= tare) {
+      setError('El peso bruto debe ser mayor a la tara del bin')
       return
+    }
+    if (netWeight < 20 || netWeight > 3000) {
+      const confirmed = window.confirm(
+        `El peso neto calculado es ${formatKg(netWeight)}, un valor inusual (normalmente entre 20 y 3.000 kg). ¿Confirmas que la lectura de la báscula es correcta?`,
+      )
+      if (!confirmed) return
     }
 
     setSaving(true)
@@ -429,7 +435,7 @@ export default function MolinoScrap({ user }) {
                     onClick={handleRefresh}
                     disabled={loading || refreshing || saving || !supabase}
                     aria-label="Actualizar bins y últimos pesajes"
-                    className="flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-slate-300 px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="flex min-h-12 shrink-0 items-center justify-center gap-2 rounded-xl border border-slate-300 px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
                     Actualizar
@@ -479,7 +485,7 @@ export default function MolinoScrap({ user }) {
                         type="button"
                         onClick={() => setScanning(false)}
                         aria-label="Cerrar escáner QR"
-                        className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-300 text-slate-800"
+                        className="flex h-12 w-12 items-center justify-center rounded-xl border border-slate-300 text-slate-800"
                       >
                         <X className="h-5 w-5" aria-hidden="true" />
                       </button>
@@ -530,8 +536,14 @@ export default function MolinoScrap({ user }) {
                   value={pesoBruto}
                   onChange={(event) => setPesoBruto(event.target.value)}
                   placeholder="0"
+                  aria-invalid={Boolean(selectedBin && (!pesoBruto || grossWeight <= tare))}
                   className="min-h-14 w-full rounded-xl border border-slate-300 px-4 text-2xl font-bold outline-none focus:border-orange-700 focus:ring-2 focus:ring-orange-700/20"
                 />
+                {selectedBin && (!pesoBruto || grossWeight <= tare) && (
+                  <p role="alert" className="mt-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm font-bold text-red-800">
+                    El peso bruto debe ser mayor a la tara del bin ({formatKg(tare)}).
+                  </p>
+                )}
               </div>
 
               <div className="rounded-xl bg-slate-50 p-4">

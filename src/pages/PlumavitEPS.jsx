@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   LoaderCircle,
   Plus,
+  Printer,
   Truck,
 } from 'lucide-react'
 import { supabase, supabaseConfigurationError } from '../lib/supabaseClient'
@@ -23,6 +24,23 @@ function getErrorMessage(error) {
 
 function palletCode(sequence) {
   return `PALLET-EPS-${String(sequence).padStart(2, '0')}`
+}
+
+function getLoggedInUserName(fallbackName) {
+  try {
+    const storedUser = JSON.parse(localStorage.getItem('greenspot_user') || 'null')
+    return storedUser?.nombre_completo || fallbackName || 'Operario'
+  } catch {
+    return fallbackName || 'Operario'
+  }
+}
+
+function formatLocalDate(value) {
+  if (!value) return 'Fecha no disponible'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime())
+    ? 'Fecha no disponible'
+    : date.toLocaleString('es-CL', { timeZone: 'America/Santiago' })
 }
 
 function sortByIdAscending(a, b) {
@@ -64,6 +82,7 @@ export default function PlumavitEPS({ user }) {
   const [tableAvailable, setTableAvailable] = useState(true)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [palletVale, setPalletVale] = useState(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
@@ -84,12 +103,12 @@ export default function PlumavitEPS({ user }) {
       const [openResult, closedResult, latestResult] = await Promise.all([
         supabase
           .from('pallets_eps')
-          .select('id_pallet, codigo_pallet, bloques_actuales, estado')
+          .select('id_pallet, codigo_pallet, bloques_actuales, estado, fecha_cierre, operario_cierre')
           .eq('estado', 'EN_PROCESO')
           .order('id_pallet', { ascending: true }),
         supabase
           .from('pallets_eps')
-          .select('id_pallet, codigo_pallet, bloques_actuales, estado')
+          .select('id_pallet, codigo_pallet, bloques_actuales, estado, fecha_cierre, operario_cierre')
           .in('estado', ['COMPLETO', 'BODEGA_EXTERIOR'])
           .order('id_pallet', { ascending: false })
           .limit(5),
@@ -161,6 +180,7 @@ export default function PlumavitEPS({ user }) {
     })
 
     if (updatedPallet.estado === 'COMPLETO' || updatedPallet.estado === 'BODEGA_EXTERIOR') {
+      setPalletVale(updatedPallet)
       setPalletsCerrados((current) => (
         [updatedPallet, ...current.filter(
           (item) => String(item.id_pallet) !== String(updatedPallet.id_pallet),
@@ -211,7 +231,7 @@ export default function PlumavitEPS({ user }) {
           const { data, error: insertError } = await supabase
             .from('pallets_eps')
             .insert(newPallet)
-            .select('id_pallet, codigo_pallet, bloques_actuales, estado')
+            .select('id_pallet, codigo_pallet, bloques_actuales, estado, fecha_cierre, operario_cierre')
             .single()
 
           if (insertError) throw insertError
@@ -279,10 +299,12 @@ export default function PlumavitEPS({ user }) {
           .update({
             bloques_actuales: updatedPallet.bloques_actuales,
             estado: updatedPallet.estado,
+            fecha_cierre: updatedPallet.fecha_cierre || null,
+            operario_cierre: updatedPallet.operario_cierre || null,
           })
           .eq('id_pallet', selectedPallet.id_pallet)
           .eq('estado', 'EN_PROCESO')
-          .select('id_pallet, codigo_pallet, bloques_actuales, estado')
+          .select('id_pallet, codigo_pallet, bloques_actuales, estado, fecha_cierre, operario_cierre')
           .single()
 
         if (updateError) throw updateError
@@ -326,6 +348,10 @@ export default function PlumavitEPS({ user }) {
       ...selectedPallet,
       bloques_actuales: bloquesActuales,
       estado: bloquesActuales === 9 ? 'COMPLETO' : 'EN_PROCESO',
+      fecha_cierre: bloquesActuales === 9 ? new Date().toISOString() : null,
+      operario_cierre: bloquesActuales === 9
+        ? getLoggedInUserName(user?.nombre_completo)
+        : null,
     }
 
     const message = bloquesActuales === 9
@@ -346,6 +372,23 @@ export default function PlumavitEPS({ user }) {
 
   return (
     <main className="min-h-screen bg-slate-100 px-4 py-6 text-slate-900 sm:px-6">
+      <style>{`
+        @media print {
+          body * { visibility: hidden !important; }
+          .eps-pallet-label-print,
+          .eps-pallet-label-print * { visibility: visible !important; }
+          .eps-pallet-label-print {
+            position: absolute !important;
+            inset: 0 !important;
+            width: 100% !important;
+            max-width: none !important;
+            margin: 0 !important;
+            border: 0 !important;
+            box-shadow: none !important;
+          }
+          .eps-pallet-label-print button { display: none !important; }
+        }
+      `}</style>
       <div className="mx-auto max-w-2xl space-y-5">
         <header className="rounded-2xl bg-indigo-900 p-5 text-white shadow-sm sm:p-6">
           <div className="flex items-center gap-3">
@@ -384,6 +427,74 @@ export default function PlumavitEPS({ user }) {
           <div role="status" className="flex gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
             <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
             <p>{notice}</p>
+          </div>
+        )}
+
+        {palletVale && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/75 p-4">
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="eps-pallet-label-title"
+              className="eps-pallet-label-print my-auto w-full max-w-xl rounded-2xl border-4 border-indigo-300 bg-yellow-100 p-5 text-slate-950 shadow-2xl sm:p-7"
+            >
+              <h2
+                id="eps-pallet-label-title"
+                className="text-center text-xl font-black uppercase tracking-wide text-indigo-950 sm:text-2xl"
+              >
+                DATOS PARA ANOTAR EN EL VALE DEL PALLET (EPS)
+              </h2>
+              <dl className="mt-5 space-y-3">
+                <div className="rounded-xl bg-white/80 p-4">
+                  <dt className="text-sm font-bold uppercase text-slate-600">Código de Pallet / Vale</dt>
+                  <dd className="mt-1 break-all text-3xl font-black">{palletVale.codigo_pallet}</dd>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="rounded-xl bg-white/80 p-4">
+                    <dt className="text-sm font-bold uppercase text-slate-600">Material</dt>
+                    <dd className="mt-1 text-lg font-black">Poliestireno Expandido (EPS / Plumavit)</dd>
+                  </div>
+                  <div className="rounded-xl bg-white/80 p-4">
+                    <dt className="text-sm font-bold uppercase text-slate-600">Cantidad de Bloques</dt>
+                    <dd className="mt-1 text-lg font-black">
+                      {palletVale.bloques_actuales} de 9 bloques prensados (1m)
+                    </dd>
+                  </div>
+                  <div className="rounded-xl bg-white/80 p-4">
+                    <dt className="text-sm font-bold uppercase text-slate-600">Fecha y Hora de Cierre</dt>
+                    <dd className="mt-1 text-lg font-black">{formatLocalDate(palletVale.fecha_cierre)}</dd>
+                  </div>
+                  <div className="rounded-xl bg-white/80 p-4">
+                    <dt className="text-sm font-bold uppercase text-slate-600">Operario / Turno</dt>
+                    <dd className="mt-1 text-lg font-black">
+                      {palletVale.operario_cierre || 'Operario no informado'}
+                    </dd>
+                  </div>
+                  <div className="rounded-xl bg-white/80 p-4 sm:col-span-2">
+                    <dt className="text-sm font-bold uppercase text-slate-600">Destino</dt>
+                    <dd className="mt-1 text-lg font-black">Bodega Exterior</dd>
+                  </div>
+                </div>
+              </dl>
+              <div className="mt-5 grid gap-3 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="flex min-h-14 items-center justify-center gap-2 rounded-xl bg-indigo-800 px-4 text-base font-black text-white hover:bg-indigo-900"
+                >
+                  <Printer className="h-5 w-5" aria-hidden="true" />
+                  Imprimir Etiqueta / Vale
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPalletVale(null)}
+                  className="flex min-h-14 items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 text-base font-black text-white hover:bg-slate-800"
+                >
+                  <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
+                  Listo, ya lo anoté
+                </button>
+              </div>
+            </section>
           </div>
         )}
 
@@ -508,18 +619,27 @@ export default function PlumavitEPS({ user }) {
           ) : (
             <ul className="divide-y divide-slate-200">
               {palletsCerrados.map((pallet) => (
-                <li key={pallet.id_pallet} className="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                <li key={pallet.id_pallet} className="flex flex-col justify-between gap-3 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center">
                   <div>
                     <p className="font-bold">{pallet.codigo_pallet}</p>
                     <p className="text-sm text-slate-600">{pallet.bloques_actuales} de 9 bloques</p>
                   </div>
-                  <span className={`rounded-full px-3 py-1 text-xs font-bold ${
-                    pallet.estado === 'BODEGA_EXTERIOR'
-                      ? 'bg-blue-100 text-blue-900'
-                      : 'bg-emerald-100 text-emerald-900'
-                  }`}>
-                    {pallet.estado === 'BODEGA_EXTERIOR' ? 'BODEGA EXTERIOR' : 'COMPLETO'}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`rounded-full px-3 py-1 text-xs font-bold ${
+                      pallet.estado === 'BODEGA_EXTERIOR'
+                        ? 'bg-blue-100 text-blue-900'
+                        : 'bg-emerald-100 text-emerald-900'
+                    }`}>
+                      {pallet.estado === 'BODEGA_EXTERIOR' ? 'BODEGA EXTERIOR' : 'COMPLETO'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPalletVale(pallet)}
+                      className="min-h-12 rounded-xl border-2 border-indigo-800 px-4 text-sm font-bold text-indigo-900 hover:bg-indigo-50"
+                    >
+                      Ver Datos Vale
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>

@@ -20,7 +20,7 @@ La aplicación tiene cuatro etapas principales y una ruta operativa complementar
 flowchart LR
     A["1. Recepción en Patio<br/>Guía, proveedor, polímero<br/>kilos teóricos"] -->
     B["2. Molino / Triturado<br/>Peso bruto - tara fija<br/>Pesaje en espera de horno"]
-    B --> C["3. Moledora / Extrusora / Horno → Silo<br/>Alimentación continua por bin<br/>Cierre y pesaje del maxisaco"]
+    B --> C["3. Moledora / Extrusora / Horno → Silo<br/>Alimentación continua por bin<br/>Cierre de maxisaco o lote EPS"]
     C --> D["4. Bodega y Jefatura<br/>Inventario, auditoría,<br/>despachos y exportación"]
     A -. "Ruta de EPS" .-> E["Prensa Plumavit<br/>Pallets de hasta 9 bloques"]
     E --> D
@@ -28,7 +28,7 @@ flowchart LR
 
 ### 1. Recepción de materia prima — Patio
 
-`src/pages/RecepcionPatio.jsx` registra la guía de despacho del camión, proveedor y tipo de residuo. Las cantidades aceptadas y rechazadas se utilizan para calcular kilos teóricos con el peso unitario configurado en `tipos_residuo`. El historial muestra el folio interno y la guía física del camión.
+`src/pages/RecepcionPatio.jsx` registra la guía de despacho del camión, proveedor y tipo de residuo. Las cantidades aceptadas y rechazadas se utilizan para calcular kilos teóricos con el peso unitario configurado en `tipos_residuo`. El material rechazado permanece en cuarentena del patio hasta que el proveedor gestione y costee su retiro a vertedero autorizado; solo los kilos aceptados ingresan al stock operativo y Molino.
 
 ### 2. Molino / Triturado — `MolinoScrap.jsx`
 
@@ -45,13 +45,13 @@ Se selecciona el polímero y se abre o retoma un maxisaco `EN_LLENADO`. Los bins
 3. Los kilos netos se acumulan en el maxisaco activo.
 4. Al ingresar el peso neto de pellet medido en la báscula de silo, se calcula la merma y se cierra el maxisaco como `EN_BODEGA`.
 
-La estación Molino recibe los cambios de bins y pesajes por Realtime; la pantalla de Extrusión vuelve a cargar sus datos después del vaciado. Si la merma supera el 8 %, se exige una causal técnica antes del cierre.
+La estación Molino recibe los cambios de bins y pesajes por Realtime; la pantalla de Extrusión vuelve a cargar sus datos después del vaciado. Si la merma supera el 8 %, se exige una causal técnica antes del cierre. Los tipos de residuo identificados como EPS/Plumavit cierran como `PALLET_EPS`, requieren cantidad de pallets y peso total neto y no reciben un vale `VALE-XXXX`; los demás polímeros conservan su flujo `MAXISACO`.
 
 ### 4. Bodega, despachos y panel de Jefatura — `DashboardJefatura.jsx`
 
 El panel presenta indicadores e inventario vivo, consulta el historial de recepciones, pesajes, corridas, pallets, despachos y auditoría, y permite exportar los historiales a Excel (`.xlsx`). Jefatura puede despachar maxisacos o pallets EPS y administrar bins y cuentas de personal.
 
-Los maxisacos se identifican con un vale como `VALE-0001`. En la pestaña de Maestros se generan e imprimen etiquetas QR fijas para los bins.
+Los maxisacos se identifican con un vale como `VALE-0001`; los lotes de Plumavit/EPS usan un correlativo independiente `VALE-EPS-0001` y almacenan la cantidad de pallets y el peso total. En la pestaña de Maestros se generan e imprimen etiquetas QR fijas para los bins.
 
 El inventario se desglosa por polímero y los historiales permiten revisar recepciones, pesajes y corridas por material. El KPI de merma visible en el panel corresponde al promedio general de corridas; no hay actualmente un KPI agregado de merma por polímero.
 
@@ -87,6 +87,18 @@ greenspot-planta/
 │   ├── App.jsx                     # Sesión, roles y navegación de estaciones
 │   ├── index.css                   # Entrada de Tailwind CSS v4
 │   └── main.jsx                    # Punto de entrada React
+├── supabase/
+│   └── migrations/
+│       ├── 20261129010000_add_receipt_rejection_tracking.sql
+│       │                                # Campos de rechazo y aviso al proveedor
+│       ├── 20261129020000_add_eps_packaging_to_extrusion.sql
+│       │                                # Empaque EPS, cantidad de pallets y vale opcional
+│       ├── 20261129030000_add_rejection_quarantine_tracking.sql
+│       │                                # Ubicación, estado y retiro de cuarentena
+│       ├── 20261129040000_add_eps_closure_label_metadata.sql
+│       │                                # Fecha/hora y operario de cierre EPS
+│       └── 20261129050000_add_eps_pallet_closure_metadata.sql
+                                         # Fecha/hora y operario del pallet prensado
 ├── .env                            # Configuración local; ignorada por Git
 ├── .gitignore                      # Excluye secretos, dependencias y artefactos
 ├── eslint.config.js                # Configuración de ESLint
@@ -99,7 +111,7 @@ greenspot-planta/
 
 En esta versión no existe `src/components/`: las vistas operativas están organizadas en `src/pages/`. Tampoco existe `vercel.json`. La aplicación navega mediante estado de React desde `/` y no define rutas URL anidadas; Vercel puede detectar y construir el proyecto Vite desde su configuración estándar. Si se incorporan rutas directas en el futuro, se debe revisar entonces si hace falta una regla de fallback SPA.
 
-`node_modules/` y `dist/` son directorios generados localmente y no forman parte del código fuente versionado. El repositorio no incluye migraciones SQL; el esquema, las relaciones, las políticas RLS y la publicación Realtime se configuran en Supabase.
+`node_modules/` y `dist/` son directorios generados localmente y no forman parte del código fuente versionado. El repositorio incluye migraciones SQL para la trazabilidad de rechazos, cuarentena y empaque EPS; el resto del esquema, las relaciones, las políticas RLS y la publicación Realtime se configuran en Supabase.
 
 ## Tecnologías y dependencias
 
@@ -154,6 +166,8 @@ Reemplaza los valores de ejemplo por la URL del proyecto y su clave pública cor
 
 Reinicia Vite después de cambiar las variables.
 
+Antes de usar la recepción con resultado de inspección, aplica `supabase/migrations/20261129010000_add_receipt_rejection_tracking.sql` en el SQL Editor de Supabase. Para los cierres diferenciados de EPS, aplica `supabase/migrations/20261129020000_add_eps_packaging_to_extrusion.sql`; agrega `tipo_empaque`, `cantidad_pallets` y `codigo_vale`, y permite que `numero_vale` sea nulo en lotes EPS. Para administrar la cuarentena y registrar retiros a vertedero, aplica `supabase/migrations/20261129030000_add_rejection_quarantine_tracking.sql`, que agrega la ubicación física, el estado del material y los datos del retiro. Para imprimir y reimprimir vales EPS con la fecha de cierre y el operario, aplica `supabase/migrations/20261129040000_add_eps_closure_label_metadata.sql`. Para registrar y consultar la fecha y el operario de cierre de los pallets de la prensa Plumavit, aplica `supabase/migrations/20261129050000_add_eps_pallet_closure_metadata.sql`.
+
 ### 3. Ejecutar y validar localmente
 
 ```bash
@@ -189,11 +203,11 @@ Las páginas consultan las tablas indicadas en Supabase. Los nombres de columnas
 |---|---|
 | `proveedores` | Catálogo de proveedores: `id_proveedor`, `rut_empresa`, `razon_social`. |
 | `tipos_residuo` | Catálogo de materiales: `id_tipo_residuo`, `codigo`, `nombre` y `peso_teorico_unidad_kg`. |
-| `recepciones_guia` | Guías y recepción: `folio_interno`, `numero_guia`, cantidades aceptadas/rechazadas y kilos teóricos calculados. |
+| `recepciones_guia` | Guías, kilos aceptados/rechazados, motivo y estado de cuarentena (`EN_PATIO_ESPERANDO_VERTEDERO` / `RETIRADO_A_VERTEDERO`), ubicación y datos del retiro. |
 | `bins_maestro` | Contenedores reutilizables: `id_bin`, `codigo_qr`, `tara_kg` y `estado`. |
 | `pesajes_scrap` | Pesaje por bin: peso bruto, tara aplicada, tipo de residuo, peso neto y `estado_consumo`. |
-| `corridas_extrusion` | Lotes y maxisacos: `numero_vale`, `id_tipo_residuo`, kilos alimentados, kilos de pellet, datos de merma y `estado_stock`. |
-| `pallets_eps` | Avance de prensado EPS: código del pallet, bloques actuales y estado. |
+| `corridas_extrusion` | Lotes de `MAXISACO` o `PALLET_EPS`: `tipo_empaque`, `cantidad_pallets`, `numero_vale` opcional para EPS, `id_tipo_residuo`, kilos alimentados, peso neto, merma y `estado_stock`. |
+| `pallets_eps` | Avance de prensado EPS: código, bloques actuales, estado, `fecha_cierre` y `operario_cierre` para el vale físico. |
 | `despachos_salida` | Guía de salida, cliente/destino, producto, referencia y kilos despachados. |
 | `logs_auditoria` | Registro de operaciones sobre tablas, filas afectadas, datos y usuario. |
 | `usuarios_planta` | Cuentas operativas: usuario, clave, nombre, rol y estado activo. Esta es la tabla consultada por el login; no se usa una tabla llamada `usuarios`. |
