@@ -16,17 +16,9 @@ import { supabase, supabaseConfigurationError } from '../lib/supabaseClient'
 
 const colors = ['Negro', 'Gris', 'Azul', 'Natural']
 const numberFormat = new Intl.NumberFormat('es-CL', { maximumFractionDigits: 2 })
-const labelNumberFormat = new Intl.NumberFormat('es-CL', {
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
-})
 
 function formatKg(value) {
   return `${numberFormat.format(Number(value) || 0)} kg`
-}
-
-function formatLabelKg(value) {
-  return `${labelNumberFormat.format(Number(value) || 0)} kg`
 }
 
 function getErrorMessage(error) {
@@ -57,8 +49,8 @@ function formatValeSequence(sequence) {
   return `VALE-${String(sequence).padStart(4, '0')}`
 }
 
-function isEpsMaterial(tipo) {
-  return /EPS|PLUMAVIT/i.test(`${tipo?.codigo ?? ''} ${tipo?.nombre ?? ''}`)
+function isEpsBloq(tipo) {
+  return tipo?.codigo === 'EPS-BLOQ'
 }
 
 function getLoggedInUserName(fallbackName) {
@@ -84,7 +76,6 @@ export default function ExtrusionSilo({ user }) {
   const [tiposResiduo, setTiposResiduo] = useState([])
   const [tipoMaterialId, setTipoMaterialId] = useState('')
   const [kilosPelletMaxisaco, setKilosPelletMaxisaco] = useState('')
-  const [cantidadPallets, setCantidadPallets] = useState('')
   const [colorPellet, setColorPellet] = useState('Negro')
   const [causalTecnica, setCausalTecnica] = useState('')
   const [ultimoValeEmitido, setUltimoValeEmitido] = useState(null)
@@ -100,7 +91,6 @@ export default function ExtrusionSilo({ user }) {
     () => tiposResiduo.find((tipo) => String(tipo.id_tipo_residuo) === tipoMaterialId),
     [tipoMaterialId, tiposResiduo],
   )
-  const esPalletEps = isEpsMaterial(tipoMaterial)
   const siloActivo = useMemo(
     () => corridasEnLlenado.find(
       (corrida) => String(corrida.id_tipo_residuo) === tipoMaterialId,
@@ -165,10 +155,12 @@ export default function ExtrusionSilo({ user }) {
           .from('corridas_extrusion')
           .select('*, tipos_residuo ( codigo, nombre )')
           .eq('estado_stock', 'EN_LLENADO')
+          .neq('tipo_empaque', 'PALLET_EPS')
           .order('id_corrida', { ascending: false }),
         supabase
           .from('corridas_extrusion')
           .select('*, tipos_residuo ( codigo, nombre )')
+          .neq('tipo_empaque', 'PALLET_EPS')
           .order('id_corrida', { ascending: false })
           .limit(5),
       ])
@@ -178,10 +170,22 @@ export default function ExtrusionSilo({ user }) {
       if (activeRunsResult.error) throw new Error(`Lotes en llenado: ${activeRunsResult.error.message}`)
       if (recentRunsResult.error) throw new Error(`Historial de corridas: ${recentRunsResult.error.message}`)
 
-      setTiposResiduo(tiposResult.data ?? [])
+      const tiposEpsBloq = new Set(
+        (tiposResult.data ?? [])
+          .filter(isEpsBloq)
+          .map((tipo) => String(tipo.id_tipo_residuo)),
+      )
+      const tiposPermitidos = (tiposResult.data ?? []).filter((tipo) => !isEpsBloq(tipo))
+      const soloMaxisacos = (corrida) => (
+        corrida.tipo_empaque !== 'PALLET_EPS'
+        && !tiposEpsBloq.has(String(corrida.id_tipo_residuo))
+        && !isEpsBloq(getRelatedType(corrida))
+      )
+
+      setTiposResiduo(tiposPermitidos)
       setPendingPesajes(pesajesResult.data ?? [])
-      setCorridasEnLlenado(activeRunsResult.data ?? [])
-      setCorridasRecientes(recentRunsResult.data ?? [])
+      setCorridasEnLlenado((activeRunsResult.data ?? []).filter(soloMaxisacos))
+      setCorridasRecientes((recentRunsResult.data ?? []).filter(soloMaxisacos))
       setError('')
       return true
     } catch (loadError) {
@@ -253,9 +257,7 @@ export default function ExtrusionSilo({ user }) {
       return
     }
     if (!maxisacoActivo) {
-      setError(esPalletEps
-        ? 'Inicia un lote EPS en llenado antes de vaciar bins.'
-        : 'Inicia o selecciona un maxisaco en llenado antes de vaciar bins.')
+      setError('Inicia o selecciona un maxisaco en llenado antes de vaciar bins.')
       return
     }
     if (String(pesaje.id_tipo_residuo) !== String(maxisacoActivo.id_tipo_residuo)) {
@@ -342,10 +344,7 @@ export default function ExtrusionSilo({ user }) {
         throw auditError
       }
 
-      const activeRunLabel = esPalletEps
-        ? 'lote de pallets EPS'
-        : `maxisaco ${maxisacoActivo.numero_vale}`
-      setNotice(`${pesaje.bins_maestro?.codigo_qr || 'Bin'} vaciado y liberado. ${formatKg(netWeight)} agregados al ${activeRunLabel}.`)
+      setNotice(`${pesaje.bins_maestro?.codigo_qr || 'Bin'} vaciado y liberado. ${formatKg(netWeight)} agregados al maxisaco ${maxisacoActivo.numero_vale}.`)
       const dashboardReloaded = await cargarDatos({ silent: true })
       const pouredBinsReloaded = await cargarBinsVolcados(maxisacoActivo.id_corrida)
       if (!dashboardReloaded || !pouredBinsReloaded) {
@@ -363,7 +362,6 @@ export default function ExtrusionSilo({ user }) {
   }, [
     cargarBinsVolcados,
     cargarDatos,
-    esPalletEps,
     maxisacoActivo,
     user.nombre_completo,
   ])
@@ -438,19 +436,16 @@ export default function ExtrusionSilo({ user }) {
     setSavingRun(true)
     let numeroVale = ''
     try {
-      let baseVale = null
-      if (!esPalletEps) {
-        const { data: latest, error: latestError } = await supabase
-          .from('corridas_extrusion')
-          .select('id_corrida')
-          .order('id_corrida', { ascending: false })
-          .limit(1)
-          .maybeSingle()
+      const { data: latest, error: latestError } = await supabase
+        .from('corridas_extrusion')
+        .select('id_corrida')
+        .order('id_corrida', { ascending: false })
+        .limit(1)
+        .maybeSingle()
 
-        if (latestError) throw latestError
-        const nextSequence = (Number(latest?.id_corrida) || 0) + 1
-        baseVale = formatValeSequence(nextSequence)
-      }
+      if (latestError) throw latestError
+      const nextSequence = (Number(latest?.id_corrida) || 0) + 1
+      const baseVale = formatValeSequence(nextSequence)
 
       let corridaCreada = null
       let duplicateError
@@ -459,10 +454,7 @@ export default function ExtrusionSilo({ user }) {
         kilos_scrap_entrada: 0,
         kilos_scrap_alimentados: 0,
         kilos_pellet_maxisaco: 0,
-        tipo_empaque: esPalletEps ? 'PALLET_EPS' : 'MAXISACO',
-        cantidad_pallets: 0,
-        codigo_vale: null,
-        ...(esPalletEps ? { numero_vale: null } : {}),
+        tipo_empaque: 'MAXISACO',
         estado_stock: 'EN_LLENADO',
         operario_nombre: getLoggedInUserName(user?.nombre_completo),
       }
@@ -471,16 +463,15 @@ export default function ExtrusionSilo({ user }) {
         throw new Error('El identificador del polímero seleccionado no es válido.')
       }
 
-      const maxAttempts = esPalletEps ? 1 : 5
-      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        if (!esPalletEps) {
-          const now = new Date()
-          const suffix = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${Math.random().toString(36).slice(2, 4).toUpperCase()}`
-          numeroVale = attempt === 0 ? baseVale : `${baseVale}-${suffix}`
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const now = new Date()
+        const suffix = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${Math.random().toString(36).slice(2, 4).toUpperCase()}`
+        numeroVale = attempt === 0 ? baseVale : `${baseVale}-${suffix}`
+        const runData = {
+          ...baseRunData,
+          codigo_vale: numeroVale,
+          numero_vale: numeroVale,
         }
-        const runData = esPalletEps
-          ? baseRunData
-          : { ...baseRunData, codigo_vale: numeroVale, numero_vale: numeroVale }
         let { data, error: insertError } = await supabase
           .from('corridas_extrusion')
           .insert(runData)
@@ -519,10 +510,8 @@ export default function ExtrusionSilo({ user }) {
           usuario_nombre: user.nombre_completo,
         })
 
-      if (auditError) throw new Error(`El lote se abrió, pero falló la auditoría: ${auditError.message}`)
-      setNotice(esPalletEps
-        ? `Lote de pallets EPS abierto para ${tipoMaterial.nombre}.`
-        : `Maxisaco ${numeroVale} abierto para ${tipoMaterial.nombre}.`)
+      if (auditError) throw new Error(`El maxisaco se abrió, pero falló la auditoría: ${auditError.message}`)
+      setNotice(`Maxisaco ${numeroVale} abierto para ${tipoMaterial.nombre}.`)
       await cargarDatos({ silent: true })
     } catch (createError) {
       setError(getErrorMessage(createError))
@@ -536,20 +525,11 @@ export default function ExtrusionSilo({ user }) {
     setError('')
     setNotice('')
     if (!maxisacoActivo) {
-      setError(esPalletEps
-        ? 'No hay un lote EPS activo en llenado.'
-        : 'No hay un maxisaco activo en llenado.')
+      setError('No hay un maxisaco activo en llenado.')
       return
     }
     if (!kilosPelletMaxisaco || Number(kilosPelletMaxisaco) <= 0) {
       setError('Ingresa el peso neto total del lote en la báscula (mayor a 0).')
-      return
-    }
-    if (
-      esPalletEps
-      && (!Number.isInteger(Number(cantidadPallets)) || Number(cantidadPallets) <= 0)
-    ) {
-      setError('Ingresa una cantidad de pallets EPS mayor a cero.')
       return
     }
     if (Number(maxisacoActivo.kilos_scrap_alimentados || 0) <= 0) {
@@ -590,19 +570,12 @@ export default function ExtrusionSilo({ user }) {
 
     setCerrandoMaxisaco(true)
     const closedAt = new Date()
-    const closedBy = getLoggedInUserName(user?.nombre_completo)
-    const codigoVale = esPalletEps
-      ? `VALE-EPS-${String(maxisacoActivo.id_corrida).padStart(4, '0')}`
-      : maxisacoActivo.codigo_vale || maxisacoActivo.numero_vale
     const updateData = {
       kilos_scrap_entrada: scrapTotal,
       kilos_scrap_alimentados: scrapTotal,
       kilos_pellet_maxisaco: pelletFinal,
-      tipo_empaque: esPalletEps ? 'PALLET_EPS' : 'MAXISACO',
-      cantidad_pallets: esPalletEps ? Number(cantidadPallets) : 0,
-      codigo_vale: codigoVale,
-      fecha_cierre: closedAt.toISOString(),
-      operario_cierre: closedBy,
+      tipo_empaque: 'MAXISACO',
+      codigo_vale: maxisacoActivo.codigo_vale || maxisacoActivo.numero_vale,
       merma_kg: mermaKg,
       merma_porcentaje: mermaPorcentaje,
       porcentaje_merma: mermaPorcentaje,
@@ -625,22 +598,16 @@ export default function ExtrusionSilo({ user }) {
       if (!corridaCerrada) throw new Error('El lote ya fue cerrado o dejó de estar en llenado.')
 
       setUltimoValeEmitido({
-        tipoEmpaque: esPalletEps ? 'PALLET_EPS' : 'MAXISACO',
         numeroVale: corridaCerrada.numero_vale,
-        codigoVale: esPalletEps ? corridaCerrada.codigo_vale || codigoVale : null,
         material: tipoMaterial.nombre,
         color: colorPellet,
-        cantidadPallets: esPalletEps ? Number(cantidadPallets) : 0,
         kilosNetos: pelletFinal,
-        pesoPromedioPallet: esPalletEps ? pelletFinal / Number(cantidadPallets) : 0,
         kilosScrap: scrapTotal,
         mermaKg,
         fecha: closedAt.toLocaleString('es-CL'),
-        operarioCierre: corridaCerrada.operario_cierre || closedBy,
         merma: mermaPorcentaje,
       })
       setKilosPelletMaxisaco('')
-      setCantidadPallets('')
       setColorPellet('Negro')
       setCausalTecnica('')
 
@@ -667,9 +634,7 @@ export default function ExtrusionSilo({ user }) {
         if (!reloaded) messages.push('Lote cerrado, pero no se pudo recargar el estado de la estación.')
         setError(messages.join(' '))
       } else {
-        setNotice(esPalletEps
-          ? `${codigoVale} cerrado y enviado a bodega. Anota los datos del vale de pallets.`
-          : `${corridaCerrada.numero_vale} cerrado y enviado a bodega.`)
+        setNotice(`${corridaCerrada.numero_vale} cerrado y enviado a bodega.`)
       }
     } catch (closeError) {
       console.error('Error al cerrar el lote y enviarlo a bodega:', closeError)
@@ -684,7 +649,6 @@ export default function ExtrusionSilo({ user }) {
   function handleTipoMaterialChange(event) {
     setTipoMaterialId(event.target.value)
     setKilosPelletMaxisaco('')
-    setCantidadPallets('')
     setCausalTecnica('')
     setColorPellet('Negro')
     setError('')
@@ -695,7 +659,6 @@ export default function ExtrusionSilo({ user }) {
     setUltimoValeEmitido(null)
     setTipoMaterialId('')
     setKilosPelletMaxisaco('')
-    setCantidadPallets('')
     setColorPellet('Negro')
     setCausalTecnica('')
     setError('')
@@ -703,9 +666,6 @@ export default function ExtrusionSilo({ user }) {
   }
 
   function reimprimirEtiqueta(corrida, material) {
-    const epsLote = corrida.tipo_empaque === 'PALLET_EPS'
-      || isEpsMaterial(getRelatedType(corrida))
-      || isEpsMaterial({ nombre: material })
     const dateValue = corrida.fecha_cierre
       || corrida.cerrado_en
       || corrida.updated_at
@@ -716,27 +676,19 @@ export default function ExtrusionSilo({ user }) {
       corrida.kilos_scrap_alimentados || corrida.kilos_scrap_entrada || 0,
     )
     const kilosPellet = Number(corrida.kilos_pellet_maxisaco) || 0
-    const palletsCount = Number(corrida.cantidad_pallets) || 0
     const merma = corrida.porcentaje_merma_real
       ?? corrida.merma_porcentaje
       ?? corrida.porcentaje_merma
       ?? (kilosScrap > 0 ? ((kilosScrap - kilosPellet) / kilosScrap) * 100 : 0)
-    const codigoVale = corrida.codigo_vale
-      || (epsLote ? `VALE-EPS-${String(corrida.id_corrida).padStart(4, '0')}` : null)
 
     setUltimoValeEmitido({
-      tipoEmpaque: epsLote ? 'PALLET_EPS' : 'MAXISACO',
-      numeroVale: epsLote ? null : corrida.numero_vale || `Corrida ${corrida.id_corrida}`,
-      codigoVale,
+      numeroVale: corrida.numero_vale || `Corrida ${corrida.id_corrida}`,
       material,
       color: corrida.color_pellet || 'Sin indicar',
-      cantidadPallets: palletsCount,
       kilosNetos: kilosPellet,
-      pesoPromedioPallet: palletsCount > 0 ? kilosPellet / palletsCount : 0,
       kilosScrap,
       mermaKg: Number(corrida.merma_kg ?? (kilosScrap - kilosPellet)) || 0,
       fecha: date && !Number.isNaN(date.getTime()) ? date.toLocaleString('es-CL') : 'Fecha no disponible',
-      operarioCierre: corrida.operario_cierre || corrida.operario_nombre || 'No informado',
       merma: Number(merma) || 0,
     })
     setError('')
@@ -794,88 +746,39 @@ export default function ExtrusionSilo({ user }) {
 
         {ultimoValeEmitido && (
           <section
-            aria-label={ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS'
-              ? 'Resumen de lote de pallets EPS'
-              : 'Datos para rotular maxisaco'}
+            aria-label="Datos para rotular maxisaco"
             className="maxisack-label-print rounded-2xl border-4 border-yellow-300 bg-yellow-100 p-5 text-slate-950 shadow-md sm:p-6"
           >
             <p className="flex items-center gap-2 text-sm font-black uppercase tracking-wide text-rose-900">
               <Tag className="h-5 w-5" aria-hidden="true" />
-              {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS'
-                ? 'DATOS PARA ANOTAR EN VALE DE PALLETS (EPS / PLUMAVIT)'
-                : 'Datos para rotular con plumón en el maxisaco'}
+              Datos para rotular con plumón en el maxisaco
             </p>
-            {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS' ? (
-              <div className="mt-4">
-                <p className="text-sm font-bold uppercase text-slate-700">N° de Vale / Lote</p>
-                <p className="mt-1 text-4xl font-black tracking-tight">{ultimoValeEmitido.codigoVale}</p>
-              </div>
-            ) : (
-              <p className="mt-4 text-3xl font-black tracking-tight">{ultimoValeEmitido.numeroVale}</p>
-            )}
+            <p className="mt-4 text-3xl font-black tracking-tight">{ultimoValeEmitido.numeroVale}</p>
             <dl className="mt-4 grid grid-cols-2 gap-3">
               <div className="rounded-xl bg-white/70 p-3">
                 <dt className="text-xs font-bold uppercase text-slate-600">Polímero</dt>
                 <dd className="mt-1 text-lg font-black">{ultimoValeEmitido.material}</dd>
               </div>
-              {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS' ? (
-                <div className="rounded-xl bg-white/70 p-3">
-                  <dt className="text-xs font-bold uppercase text-slate-600">Cantidad de pallets</dt>
-                  <dd className="mt-1 text-2xl font-black">{numberFormat.format(ultimoValeEmitido.cantidadPallets)} Pallets</dd>
-                </div>
-              ) : (
-                <div className="rounded-xl bg-white/70 p-3">
-                  <dt className="text-xs font-bold uppercase text-slate-600">Color</dt>
-                  <dd className="mt-1 text-lg font-black">{ultimoValeEmitido.color}</dd>
-                </div>
-              )}
               <div className="rounded-xl bg-white/70 p-3">
-                <dt className="text-xs font-bold uppercase text-slate-600">
-                  {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS' ? 'Kilos totales netos' : 'Kilos de pellet'}
-                </dt>
-                <dd className="mt-1 text-2xl font-black">
-                  {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS'
-                    ? formatLabelKg(ultimoValeEmitido.kilosNetos)
-                    : formatKg(ultimoValeEmitido.kilosNetos)}
-                </dd>
+                <dt className="text-xs font-bold uppercase text-slate-600">Color</dt>
+                <dd className="mt-1 text-lg font-black">{ultimoValeEmitido.color}</dd>
               </div>
-              {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS' ? (
-                <div className="rounded-xl bg-white/70 p-3">
-                  <dt className="text-xs font-bold uppercase text-slate-600">Peso promedio por pallet</dt>
-                  <dd className="mt-1 text-lg font-black">{formatLabelKg(ultimoValeEmitido.pesoPromedioPallet)}</dd>
-                </div>
-              ) : (
-                <div className="rounded-xl bg-white/70 p-3">
-                  <dt className="text-xs font-bold uppercase text-slate-600">Kilos alimentados</dt>
-                  <dd className="mt-1 text-lg font-black">{formatKg(ultimoValeEmitido.kilosScrap)}</dd>
-                </div>
-              )}
+              <div className="rounded-xl bg-white/70 p-3">
+                <dt className="text-xs font-bold uppercase text-slate-600">Kilos de pellet</dt>
+                <dd className="mt-1 text-2xl font-black">{formatKg(ultimoValeEmitido.kilosNetos)}</dd>
+              </div>
+              <div className="rounded-xl bg-white/70 p-3">
+                <dt className="text-xs font-bold uppercase text-slate-600">Kilos alimentados</dt>
+                <dd className="mt-1 text-lg font-black">{formatKg(ultimoValeEmitido.kilosScrap)}</dd>
+              </div>
               <div className="rounded-xl bg-white/70 p-3">
                 <dt className="text-xs font-bold uppercase text-slate-600">Fecha</dt>
                 <dd className="mt-1 text-sm font-bold">{ultimoValeEmitido.fecha}</dd>
               </div>
               <div className="rounded-xl bg-white/70 p-3">
-                <dt className="text-xs font-bold uppercase text-slate-600">
-                  {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS' ? 'Merma del proceso' : 'Merma real'}
-                </dt>
-                <dd className="mt-1 text-lg font-black">
-                  {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS'
-                    ? `${formatLabelKg(ultimoValeEmitido.mermaKg)} · ${labelNumberFormat.format(ultimoValeEmitido.merma)}%`
-                    : `${numberFormat.format(ultimoValeEmitido.merma)}%`}
-                </dd>
+                <dt className="text-xs font-bold uppercase text-slate-600">Merma real</dt>
+                <dd className="mt-1 text-lg font-black">{numberFormat.format(ultimoValeEmitido.merma)}%</dd>
               </div>
-              {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS' && (
-                <div className="rounded-xl bg-white/70 p-3">
-                  <dt className="text-xs font-bold uppercase text-slate-600">Fecha y hora de cierre</dt>
-                  <dd className="mt-1 text-sm font-bold">{ultimoValeEmitido.fecha}</dd>
-                </div>
-              )}
-              {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS' && (
-                <div className="rounded-xl bg-white/70 p-3">
-                  <dt className="text-xs font-bold uppercase text-slate-600">Operario que cerró</dt>
-                  <dd className="mt-1 text-sm font-bold">{ultimoValeEmitido.operarioCierre}</dd>
-                </div>
-              )}
             </dl>
             <div className="mt-5 grid gap-3 sm:grid-cols-2">
               <button
@@ -884,9 +787,7 @@ export default function ExtrusionSilo({ user }) {
                 className="flex min-h-14 w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 px-5 text-base font-bold text-white hover:bg-emerald-900"
               >
                 <Tag className="h-5 w-5" aria-hidden="true" />
-                {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS'
-                  ? 'Imprimir Etiqueta / Vale'
-                  : 'Imprimir Etiqueta'}
+                Imprimir Etiqueta
               </button>
               <button
                 type="button"
@@ -894,9 +795,7 @@ export default function ExtrusionSilo({ user }) {
                 className="flex min-h-14 w-full items-center justify-center gap-2 rounded-xl bg-slate-950 px-5 text-base font-bold text-white hover:bg-slate-800"
               >
                 <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
-                {ultimoValeEmitido.tipoEmpaque === 'PALLET_EPS'
-                  ? 'Listo / Iniciar Siguiente Lote'
-                  : 'Cerrar Vale / Nueva Corrida'}
+                Cerrar Vale / Nueva Corrida
               </button>
             </div>
           </section>
@@ -946,10 +845,10 @@ export default function ExtrusionSilo({ user }) {
               ) : !siloActivo ? (
                 <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
                   <p className="font-bold text-amber-950">
-                    No hay un {esPalletEps ? 'lote EPS' : 'maxisaco'} en llenado para {tipoMaterial?.nombre}.
+                    No hay maxisaco en llenado para {tipoMaterial?.nombre}.
                   </p>
                   <p className="mt-1 text-sm text-amber-900">
-                    Inicia el {esPalletEps ? 'lote de pallets EPS' : 'maxisaco'} para poder vaciar bins de este mismo polímero.
+                    Inicia un maxisaco para poder vaciar bins de este mismo polímero.
                   </p>
                   <button
                     type="button"
@@ -960,18 +859,14 @@ export default function ExtrusionSilo({ user }) {
                     {savingRun
                       ? <LoaderCircle className="h-5 w-5 animate-spin" aria-hidden="true" />
                       : <PackageCheck className="h-5 w-5" aria-hidden="true" />}
-                    {esPalletEps ? 'Iniciar Lote EPS en Silo' : 'Iniciar Maxisaco en Silo'}
+                    Iniciar Maxisaco en Silo
                   </button>
                 </div>
               ) : (
                 <>
                   <article className="rounded-2xl border-2 border-rose-900 bg-rose-950 p-5 text-white shadow-sm sm:p-6">
-                    <p className="text-sm font-bold uppercase tracking-wide text-rose-200">
-                      {esPalletEps ? 'Lote EPS en curso' : 'Lote en Línea / Maxisaco en curso'}
-                    </p>
-                    {!esPalletEps && (
-                      <p className="mt-2 text-3xl font-black">{siloActivo.numero_vale}</p>
-                    )}
+                    <p className="text-sm font-bold uppercase tracking-wide text-rose-200">Lote en Línea / Maxisaco en curso</p>
+                    <p className="mt-2 text-3xl font-black">{siloActivo.numero_vale}</p>
                     <p className="mt-1 text-lg font-bold">{tipoMaterial?.nombre}</p>
                     <div className="mt-5 rounded-xl bg-white/10 p-4">
                       <p className="text-sm font-semibold text-rose-100">Kilos acumulados vaciados hasta ahora</p>
@@ -1083,22 +978,16 @@ export default function ExtrusionSilo({ user }) {
 
                   <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
                     <div>
-                      <h3 className="text-lg font-bold">
-                        {esPalletEps
-                          ? 'Bloque 3 — Cierre de Lote de Pallets EPS'
-                          : 'Bloque 3 — Descarga de Silo y Cierre de Maxisaco'}
-                      </h3>
+                      <h3 className="text-lg font-bold">Bloque 3 — Descarga de Silo y Cierre de Maxisaco</h3>
                       <p className="mt-1 text-sm text-slate-600">
                         Total alimentado a la extrusora: <strong>{formatKg(kilosAlimentados)}</strong>. Registra el peso neto total obtenido.
                       </p>
                     </div>
                     <div className="space-y-4">
-                      <div className={esPalletEps ? 'grid gap-4 sm:grid-cols-2' : 'space-y-4'}>
+                      <div className="space-y-4">
                         <div>
                           <label htmlFor="kilos_pellet_maxisaco" className="mb-2 block text-sm font-semibold">
-                            {esPalletEps
-                              ? 'Peso Total Neto del Lote (kg)'
-                              : 'Kilos Netos de Pellet en Maxisaco'}
+                            Kilos Netos de Pellet en Maxisaco
                           </label>
                           <input
                             id="kilos_pellet_maxisaco"
@@ -1115,40 +1004,20 @@ export default function ExtrusionSilo({ user }) {
                           />
                         </div>
 
-                        {esPalletEps ? (
-                          <div>
-                            <label htmlFor="cantidad_pallets" className="mb-2 block text-sm font-semibold">
-                              Cantidad de Pallets Compactados
-                            </label>
-                            <input
-                              id="cantidad_pallets"
-                              type="number"
-                              inputMode="numeric"
-                              min="1"
-                              step="1"
-                              value={cantidadPallets}
-                              onChange={(event) => setCantidadPallets(event.target.value)}
-                              placeholder="Ej. 1"
-                              disabled={savingRun || Boolean(procesandoBinId) || kilosAlimentados <= 0}
-                              className="min-h-14 w-full rounded-xl border border-slate-300 px-4 text-2xl font-bold outline-none focus:border-rose-800 focus:ring-2 focus:ring-rose-800/20 disabled:bg-slate-100"
-                            />
-                          </div>
-                        ) : (
-                          <div>
-                            <label htmlFor="color_pellet" className="mb-2 block text-sm font-semibold">
-                              Color del pellet
-                            </label>
-                            <select
-                              id="color_pellet"
-                              value={colorPellet}
-                              onChange={(event) => setColorPellet(event.target.value)}
-                              disabled={savingRun || Boolean(procesandoBinId)}
-                              className="min-h-12 w-full rounded-xl border border-slate-300 bg-white px-4 text-base outline-none focus:border-rose-800 focus:ring-2 focus:ring-rose-800/20"
-                            >
-                              {colors.map((color) => <option key={color} value={color}>{color}</option>)}
-                            </select>
-                          </div>
-                        )}
+                        <div>
+                          <label htmlFor="color_pellet" className="mb-2 block text-sm font-semibold">
+                            Color del pellet
+                          </label>
+                          <select
+                            id="color_pellet"
+                            value={colorPellet}
+                            onChange={(event) => setColorPellet(event.target.value)}
+                            disabled={savingRun || Boolean(procesandoBinId)}
+                            className="min-h-12 w-full rounded-xl border border-slate-300 bg-white px-4 text-base outline-none focus:border-rose-800 focus:ring-2 focus:ring-rose-800/20"
+                          >
+                            {colors.map((color) => <option key={color} value={color}>{color}</option>)}
+                          </select>
+                        </div>
                       </div>
 
                       {kilosPelletMaxisaco !== '' && !pesoPelletValido && (
@@ -1198,11 +1067,7 @@ export default function ExtrusionSilo({ user }) {
                         {cerrandoMaxisaco
                           ? <LoaderCircle className="h-5 w-5 animate-spin" aria-hidden="true" />
                           : <Truck className="h-5 w-5" aria-hidden="true" />}
-                        {cerrandoMaxisaco
-                          ? esPalletEps ? 'Cerrando Lote EPS...' : 'Cerrando y generando vale...'
-                          : esPalletEps
-                            ? 'Cerrar Lote de Pallets EPS y Enviar a Bodega'
-                            : 'Cerrar Maxisaco y Enviar a Bodega'}
+                        {cerrandoMaxisaco ? 'Cerrando y generando vale...' : 'Cerrar Maxisaco y Enviar a Bodega'}
                       </button>
                     </div>
                   </section>
@@ -1213,8 +1078,8 @@ export default function ExtrusionSilo({ user }) {
             <section className="space-y-4 rounded-2xl bg-white p-5 shadow-sm sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-lg font-bold">Últimos lotes de extrusión</h2>
-                  <p className="mt-1 text-sm text-slate-600">Historial de maxisacos y lotes de pallets EPS.</p>
+                  <h2 className="text-lg font-bold">Últimos maxisacos de extrusión</h2>
+                  <p className="mt-1 text-sm text-slate-600">Historial de maxisacos enviados a bodega.</p>
                 </div>
                 <button
                   type="button"
@@ -1237,9 +1102,6 @@ export default function ExtrusionSilo({ user }) {
                         (item) => String(item.id_tipo_residuo) === String(corrida.id_tipo_residuo),
                       )?.nombre
                       ?? 'Material no identificado'
-                    const epsRun = corrida.tipo_empaque === 'PALLET_EPS'
-                      || isEpsMaterial(tipo)
-                      || isEpsMaterial({ nombre: material })
                     const kilosLote = Number(corrida.kilos_scrap_alimentados)
                       || Number(corrida.kilos_scrap_entrada)
                       || 0
@@ -1247,24 +1109,16 @@ export default function ExtrusionSilo({ user }) {
                     return (
                       <li key={corrida.id_corrida} className="grid gap-2 py-4 sm:grid-cols-2">
                         <div>
-                          <p className="font-bold">
-                            {epsRun
-                              ? corrida.codigo_vale || `VALE-EPS-${String(corrida.id_corrida).padStart(4, '0')}`
-                              : corrida.numero_vale || `Corrida ${corrida.id_corrida}`}
-                          </p>
+                          <p className="font-bold">{corrida.numero_vale || `Corrida ${corrida.id_corrida}`}</p>
                           <p className="mt-1 text-sm font-semibold text-emerald-900">Tipo de Polímero: {material}</p>
                           <p className="mt-1 text-xs font-bold uppercase text-slate-500">
-                            {epsRun ? 'PALLET_EPS' : 'MAXISACO'} · {corrida.estado_stock || 'Sin estado'}
+                            MAXISACO · {corrida.estado_stock || 'Sin estado'}
                           </p>
                         </div>
                         <div className="grid grid-cols-2 gap-2 text-sm sm:text-right">
                           <p>Scrap alimentado: <strong>{formatKg(kilosLote)}</strong></p>
                           {corrida.kilos_pellet_maxisaco !== null && corrida.kilos_pellet_maxisaco !== undefined && (
-                            <p>
-                              {epsRun
-                                ? `${numberFormat.format(Number(corrida.cantidad_pallets) || 0)} pallets`
-                                : 'Maxisaco'}: <strong>{formatKg(corrida.kilos_pellet_maxisaco)}</strong>
-                            </p>
+                            <p>Maxisaco: <strong>{formatKg(corrida.kilos_pellet_maxisaco)}</strong></p>
                           )}
                           {corrida.color_pellet && <p>Color: <strong>{corrida.color_pellet}</strong></p>}
                           {corrida.porcentaje_merma_real !== null && corrida.porcentaje_merma_real !== undefined && (
