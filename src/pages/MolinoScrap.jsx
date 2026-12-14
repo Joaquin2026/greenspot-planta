@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   CheckCircle2,
@@ -102,9 +102,13 @@ async function loadAvailableBins() {
     (pendingPesajesResult.data ?? []).map((pesaje) => String(pesaje.id_bin)),
   )
 
-  return (binsResult.data ?? []).filter(
-    (bin) => bin.estado === 'DISPONIBLE' && !binsConPesajeActivo.has(String(bin.id_bin)),
-  )
+  const registeredBins = binsResult.data ?? []
+  return {
+    registeredBins,
+    availableBins: registeredBins.filter(
+      (bin) => bin.estado === 'DISPONIBLE' && !binsConPesajeActivo.has(String(bin.id_bin)),
+    ),
+  }
 }
 
 async function loadRecentPesajes() {
@@ -130,6 +134,7 @@ async function loadRecentPesajes() {
 
 export default function MolinoScrap({ user }) {
   const [bins, setBins] = useState([])
+  const [registeredBins, setRegisteredBins] = useState([])
   const [tiposResiduo, setTiposResiduo] = useState([])
   const [pesajes, setPesajes] = useState([])
   const [selectedBinId, setSelectedBinId] = useState(EMPTY_VALUE)
@@ -139,13 +144,19 @@ export default function MolinoScrap({ user }) {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [qrBinCode, setQrBinCode] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const pesoBrutoInputRef = useRef(null)
+  const pendingQrProcessedRef = useRef(false)
+  const focusWeightAfterLoadRef = useRef(false)
 
   const selectedBin = useMemo(
-    () => bins.find((bin) => String(bin.id_bin) === selectedBinId),
-    [bins, selectedBinId],
+    () => registeredBins.find((bin) => String(bin.id_bin) === selectedBinId)
+      ?? bins.find((bin) => String(bin.id_bin) === selectedBinId),
+    [bins, registeredBins, selectedBinId],
   )
+  const selectedBinAvailable = bins.some((bin) => String(bin.id_bin) === selectedBinId)
   const selectedTipo = useMemo(
     () => tiposResiduo.find((tipo) => String(tipo.id_tipo_residuo) === selectedTipoId),
     [selectedTipoId, tiposResiduo],
@@ -165,6 +176,13 @@ export default function MolinoScrap({ user }) {
     ? Number(((netWeight / kilosRecepcionadosReferencia) * 100).toFixed(2))
     : null
 
+  useEffect(() => {
+    if (!loading && focusWeightAfterLoadRef.current) {
+      pesoBrutoInputRef.current?.focus()
+      focusWeightAfterLoadRef.current = false
+    }
+  }, [loading, selectedBin])
+
   const cargarDatos = useCallback(async () => {
     if (!supabase) {
       setError(supabaseConfigurationError)
@@ -173,7 +191,7 @@ export default function MolinoScrap({ user }) {
     }
 
     try {
-      const [availableBins, tiposResult, latestPesajes] = await Promise.all([
+      const [binData, tiposResult, latestPesajes] = await Promise.all([
         loadAvailableBins(),
         supabase
           .from('tipos_residuo')
@@ -185,13 +203,46 @@ export default function MolinoScrap({ user }) {
 
       if (tiposResult.error) throw tiposResult.error
 
-      setBins(availableBins)
+      setBins(binData.availableBins)
+      setRegisteredBins(binData.registeredBins)
       setSelectedBinId((current) => (
-        availableBins.some((bin) => String(bin.id_bin) === current) ? current : EMPTY_VALUE
+        binData.availableBins.some((bin) => String(bin.id_bin) === current) ? current : EMPTY_VALUE
       ))
       setTiposResiduo(tiposResult.data ?? [])
       setPesajes(latestPesajes)
       setError('')
+
+      if (!pendingQrProcessedRef.current) {
+        const pendingCode = sessionStorage.getItem('qr_bin_pendiente')?.trim() || ''
+        if (pendingCode) {
+          const normalizedCode = pendingCode.toUpperCase()
+          const registeredBin = binData.registeredBins.find(
+            (bin) => String(bin.codigo_qr ?? '').toUpperCase() === normalizedCode,
+          )
+          const isAvailable = registeredBin && binData.availableBins.some(
+            (bin) => String(bin.id_bin) === String(registeredBin.id_bin),
+          )
+          sessionStorage.removeItem('qr_bin_pendiente')
+          pendingQrProcessedRef.current = true
+          focusWeightAfterLoadRef.current = true
+          setSelectedTipoId(EMPTY_VALUE)
+          setPesoBruto(EMPTY_VALUE)
+          setQrBinCode(pendingCode)
+
+          if (registeredBin) {
+            setSelectedBinId(String(registeredBin.id_bin))
+            setNotice(`Bin ${registeredBin.codigo_qr} listo para ingresar datos`)
+            if (!isAvailable) {
+              setError(`El bin ${registeredBin.codigo_qr} está registrado, pero no está disponible para un nuevo pesaje.`)
+            }
+          } else {
+            setSelectedBinId(EMPTY_VALUE)
+            setNotice('')
+            setError(`El bin ${pendingCode} no está registrado en Supabase. Selecciona un bin disponible.`)
+          }
+        }
+      }
+
       return true
     } catch (loadError) {
       setError(`No se pudieron cargar bins y pesajes: ${getErrorMessage(loadError)}`)
@@ -263,6 +314,7 @@ export default function MolinoScrap({ user }) {
 
             setError('')
             setSelectedBinId(String(bin.id_bin))
+            setQrBinCode('')
             setNotice(`Bin ${bin.codigo_qr} seleccionado.`)
           },
         )
@@ -318,7 +370,7 @@ export default function MolinoScrap({ user }) {
       setError('Selecciona un bin disponible antes de guardar el pesaje.')
       return
     }
-    if (selectedBin.estado !== 'DISPONIBLE') {
+    if (!selectedBinAvailable || selectedBin.estado !== 'DISPONIBLE') {
       setError(`El bin ${selectedBin.codigo_qr} no está disponible para un nuevo pesaje.`)
       return
     }
@@ -410,6 +462,7 @@ export default function MolinoScrap({ user }) {
     setSelectedBinId(EMPTY_VALUE)
     setSelectedTipoId(EMPTY_VALUE)
     setPesoBruto(EMPTY_VALUE)
+    setQrBinCode('')
 
     const refreshError = await refreshAfterSave()
     let localSummaryError = ''
@@ -494,12 +547,18 @@ export default function MolinoScrap({ user }) {
                       value={selectedBinId}
                       onChange={(event) => {
                         setSelectedBinId(event.target.value)
+                        setQrBinCode('')
                         setError('')
                         setNotice('')
                       }}
                       className="min-h-12 w-full rounded-xl border border-slate-300 bg-white px-4 text-base outline-none focus:border-orange-700 focus:ring-2 focus:ring-orange-700/20"
                     >
                       <option value="">Selecciona un bin</option>
+                      {selectedBin && !selectedBinAvailable && (
+                        <option value={selectedBin.id_bin}>
+                          {selectedBin.codigo_qr} · Tara {formatKg(selectedBin.tara_kg)} · No disponible
+                        </option>
+                      )}
                       {bins.map((bin) => (
                         <option
                           key={bin.id_bin}
@@ -525,6 +584,11 @@ export default function MolinoScrap({ user }) {
                 {selectedBin && (
                   <p className="mt-2 text-sm text-slate-600">
                     Tara aplicada: <strong>{formatKg(tare)}</strong>
+                  </p>
+                )}
+                {qrBinCode && selectedBin && (
+                  <p className="mt-1 text-sm text-slate-600">
+                    El polímero no está asociado al bin; selecciónalo manualmente.
                   </p>
                 )}
               </div>
@@ -609,6 +673,7 @@ export default function MolinoScrap({ user }) {
                 <input
                   id="peso_bruto_kg"
                   name="peso_bruto_kg"
+                  ref={pesoBrutoInputRef}
                   type="number"
                   inputMode="decimal"
                   min={selectedBin ? `${tare + Number.EPSILON}` : '0'}
@@ -663,6 +728,7 @@ export default function MolinoScrap({ user }) {
                   || loading
                   || !supabase
                   || !selectedBin
+                  || !selectedBinAvailable
                   || selectedBin.estado !== 'DISPONIBLE'
                   || !selectedTipoId
                   || !weightIsValid

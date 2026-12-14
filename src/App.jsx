@@ -45,15 +45,66 @@ function getStoredUser() {
   }
 }
 
+function getInitialAppState() {
+  const user = getStoredUser()
+  const binFromUrl = new URLSearchParams(window.location.search).get('bin')?.trim() || ''
+  let pendingBin = ''
+  let qrError = ''
+
+  try {
+    if (binFromUrl) sessionStorage.setItem('qr_bin_pendiente', binFromUrl)
+    pendingBin = sessionStorage.getItem('qr_bin_pendiente') || ''
+  } catch (storageError) {
+    qrError = `No se pudo conservar el bin escaneado en esta sesión: ${storageError.message || 'error inesperado'}`
+  }
+
+  const qrBinRouteActive = Boolean(user && pendingBin)
+  if (qrBinRouteActive && binFromUrl) {
+    try {
+      window.history.replaceState({}, '', window.location.pathname)
+    } catch (historyError) {
+      qrError = `No se pudo limpiar el parámetro del bin en la dirección: ${historyError.message || 'error inesperado'}`
+    }
+  }
+
+  return {
+    user,
+    qrBinRouteActive,
+    activeTab: qrBinRouteActive ? 'molino' : 'patio',
+    visitedTabs: qrBinRouteActive ? ['patio', 'molino'] : ['patio'],
+    qrError,
+  }
+}
+
 function App() {
-  const [user, setUser] = useState(getStoredUser)
-  const [activeTab, setActiveTab] = useState('patio')
-  const [visitedTabs, setVisitedTabs] = useState(['patio'])
+  const [initialState] = useState(getInitialAppState)
+  const [user, setUser] = useState(initialState.user)
+  const [activeTab, setActiveTab] = useState(initialState.activeTab)
+  const [visitedTabs, setVisitedTabs] = useState(initialState.visitedTabs)
+  const [qrBinRouteActive, setQrBinRouteActive] = useState(initialState.qrBinRouteActive)
+  const [qrError, setQrError] = useState(initialState.qrError)
 
   function handleLogin(authenticatedUser) {
+    let pendingBin = ''
+    setQrError('')
+    try {
+      pendingBin = sessionStorage.getItem('qr_bin_pendiente') || ''
+    } catch (storageError) {
+      setQrError(`No se pudo recuperar el bin escaneado: ${storageError.message || 'error inesperado'}`)
+    }
+    if (new URLSearchParams(window.location.search).has('bin')) {
+      try {
+        window.history.replaceState({}, '', window.location.pathname)
+      } catch (historyError) {
+        setQrError(`No se pudo limpiar el parámetro del bin en la dirección: ${historyError.message || 'error inesperado'}`)
+      }
+    }
+
+    const qrRouteActive = Boolean(pendingBin)
     setUser(authenticatedUser)
-    setActiveTab('patio')
-    setVisitedTabs(['patio'])
+    setQrBinRouteActive(qrRouteActive)
+    setActiveTab(qrRouteActive ? 'molino' : 'patio')
+    setVisitedTabs(qrRouteActive ? ['patio', 'molino'] : ['patio'])
   }
 
   function handleLogout() {
@@ -63,6 +114,7 @@ function App() {
       console.error('No se pudo borrar la sesión almacenada:', error)
     }
     setUser(null)
+    setQrBinRouteActive(false)
     setActiveTab('patio')
     setVisitedTabs(['patio'])
   }
@@ -74,9 +126,20 @@ function App() {
     ))
   }
 
-  if (!user) return <Login onLogin={handleLogin} />
+  if (!user) {
+    return (
+      <>
+        {qrError && (
+          <div role="alert" className="mx-auto max-w-7xl px-4 pt-4 text-sm text-red-800 sm:px-6">
+            {qrError}
+          </div>
+        )}
+        <Login onLogin={handleLogin} />
+      </>
+    )
+  }
 
-  const isManager = user.rol === 'JEFE'
+  const isManager = user.rol === 'JEFE' && !qrBinRouteActive
 
   return (
     <div className={`min-h-screen bg-slate-100 ${isManager ? '' : 'pb-24 md:pb-8'}`}>
@@ -117,6 +180,12 @@ function App() {
         <div role="alert" className="mx-auto mt-4 flex max-w-7xl gap-3 px-4 text-sm text-amber-900 sm:px-6">
           <AlertCircle className="h-5 w-5 shrink-0" aria-hidden="true" />
           <p>{supabaseConfigurationError}</p>
+        </div>
+      )}
+      {qrError && (
+        <div role="alert" className="mx-auto mt-4 flex max-w-7xl gap-3 px-4 text-sm text-red-800 sm:px-6">
+          <AlertCircle className="h-5 w-5 shrink-0" aria-hidden="true" />
+          <p>{qrError}</p>
         </div>
       )}
 
