@@ -1732,7 +1732,12 @@ export default function DashboardJefatura({ user }) {
         <div className="qr-print-grid">
           {(binsToPrint ?? []).map((bin) => (
             <article key={bin.id_bin} className="qr-print-card">
-              <QRCodeSVG value={bin.codigo_qr} size={220} level="M" includeMargin />
+              <QRCodeSVG
+                value={`${window.location.origin}/?bin=${encodeURIComponent(bin.codigo_qr)}`}
+                size={220}
+                level="M"
+                includeMargin
+              />
               <p className="mt-4 text-4xl font-black">{bin.codigo_qr}</p>
               <p className="mt-2 text-xl font-bold">
                 Tara: {formatNumber(Number(bin.tara_kg) || 0, 2)} kg
