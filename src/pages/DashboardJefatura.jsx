@@ -209,7 +209,6 @@ export default function DashboardJefatura({ user }) {
   const [activeTable, setActiveTable] = useState(tableDefinitions[0].id)
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
-  const [exporting, setExporting] = useState(false)
   const [exportingCsv, setExportingCsv] = useState(false)
   const [error, setError] = useState('')
   const [actionError, setActionError] = useState('')
@@ -382,25 +381,23 @@ export default function DashboardJefatura({ user }) {
   const palletsListos = pallets.filter((row) => ['COMPLETO', 'BODEGA_EXTERIOR'].includes(row.estado))
   const bloquesListos = sumField(palletsListos, 'bloques_actuales')
   const pelletEnBodega = corridas.filter((row) => row.estado_stock === 'EN_BODEGA')
+  const maxisacosEnBodega = pelletEnBodega.filter((row) => !isEpsRun(row))
   const stockReferenceTime = lastUpdated?.getTime() ?? 0
   const scrapPorTipo = pesajesEnEspera.reduce((totals, row) => {
     const name = typeNames.get(String(row.id_tipo_residuo)) || `Tipo ${row.id_tipo_residuo ?? 'sin asignar'}`
     totals.set(name, (totals.get(name) || 0) + getNetWeight(row))
     return totals
   }, new Map())
-  const stockPorTipo = pelletEnBodega.reduce((totals, row) => {
+  const stockPorTipo = maxisacosEnBodega.reduce((totals, row) => {
     const name = row.tipo_polimero || 'Polímero no identificado'
     const runDate = getRunDate(row)
     const ageDays = runDate ? Math.floor((stockReferenceTime - runDate.getTime()) / 86400000) : null
-    const epsRun = isEpsRun(row)
     const current = totals.get(name) || {
       cantidadMaxisacos: 0,
-      cantidadPallets: 0,
       kilos: 0,
       maxAgeDays: null,
     }
-    if (epsRun) current.cantidadPallets += Number(row.cantidad_pallets) || 0
-    else current.cantidadMaxisacos += 1
+    current.cantidadMaxisacos += 1
     current.kilos += Number(row.kilos_pellet_maxisaco) || 0
     if (ageDays !== null) current.maxAgeDays = Math.max(current.maxAgeDays ?? 0, ageDays)
     totals.set(name, current)
@@ -413,11 +410,6 @@ export default function DashboardJefatura({ user }) {
     (total, stock) => total + stock.cantidadMaxisacos,
     0,
   )
-  const stockPalletsTotal = [...stockPorTipo.values()].reduce(
-    (total, stock) => total + stock.cantidadPallets,
-    0,
-  )
-
   const dispatchItems = [
     ...pelletEnBodega.map((row) => {
       const epsRun = isEpsRun(row)
@@ -579,43 +571,6 @@ export default function DashboardJefatura({ user }) {
     }
   }
 
-  async function exportHistory() {
-    setExporting(true)
-    setError('')
-
-    try {
-      const XLSX = await import('xlsx')
-      const workbook = XLSX.utils.book_new()
-      tableDefinitions.forEach(({ id, sheet }) => {
-        const rows = (historiales[id] ?? []).map((row) => {
-          if (id === 'recepciones_guia') {
-            const { proveedores, tipos_residuo: type, ...reception } = row
-            return {
-              ...reception,
-              'Empresa Proveedora': getProviderName({ proveedores }),
-              'Tipo de Residuo': getRelatedType({ tipos_residuo: type })?.nombre || '',
-            }
-          }
-          if (id !== 'corridas_extrusion' && id !== 'despachos_salida') return row
-          const exportRow = { ...row }
-          const typeName = exportRow.tipo_polimero
-          delete exportRow.tipos_residuo
-          delete exportRow.tipo_polimero
-          return { ...exportRow, 'Tipo de Polímero': typeName }
-        })
-        const worksheet = rows.length
-          ? XLSX.utils.json_to_sheet(rows)
-          : XLSX.utils.aoa_to_sheet([['Sin registros']])
-        XLSX.utils.book_append_sheet(workbook, worksheet, sheet)
-      })
-      XLSX.writeFile(workbook, `greenspot-jefatura-${new Date().toISOString().slice(0, 10)}.xlsx`)
-    } catch (exportError) {
-      setError(exportError instanceof Error ? exportError.message : 'No se pudo generar el archivo Excel.')
-    } finally {
-      setExporting(false)
-    }
-  }
-
   function exportarReporteCSV() {
     setExportingCsv(true)
     setActionError('')
@@ -624,33 +579,46 @@ export default function DashboardJefatura({ user }) {
       const csvRows = [
         ['Sección 1 — Producción y Mermas de Maxisacos y Lotes EPS'],
         [
-          'Vale',
-          'Tipo Empaque',
-          'Cantidad Pallets',
-          'Polímero',
-          'Kilos Scrap Alimentados',
-          'Kilos Pellet Maxisaco',
-          'Merma (kg)',
-          '% Merma Real',
-          'Estado Stock',
+          'Dia',
           'Fecha',
+          'Turno',
+          'Maquina',
+          'Tipo Producto',
+          'Kilos',
+          'Color',
+          'Vale',
+          'Ubicacion',
+          'Tipo Proceso',
+          'Observacion',
+          'Merma (kg)',
+          'Merma (%)',
         ],
         ...corridas.map((row) => {
           const runDate = getRunDate(row)
           const epsRun = isEpsRun(row)
+          const tieneVale = Boolean(row.numero_vale)
+          const dia = runDate ? String(runDate.getDate()).padStart(2, '0') : ''
+          const fecha = runDate
+            ? `${dia}-${String(runDate.getMonth() + 1).padStart(2, '0')}-${runDate.getFullYear()}`
+            : ''
           return [
+            dia,
+            fecha,
+            row.turno || 'Dia',
+            epsRun ? 'Prensa EPS' : tieneVale ? 'Extrusora' : 'Molino',
+            epsRun
+              ? `Bloques EPS (${Number(row.cantidad_pallets) || 0} pallets)`
+              : `${tieneVale ? 'Pellet' : 'Scrap'} ${row.tipo_polimero || ''}`.trim(),
+            Number(row.kilos_pellet_maxisaco) || getRunScrapKg(row),
+            row.color || 'Negro',
             epsRun
               ? row.codigo_vale || `VALE-EPS-${String(row.id_corrida).padStart(4, '0')}`
-              : row.numero_vale || `Corrida ${row.id_corrida}`,
-            row.tipo_empaque || (epsRun ? 'PALLET_EPS' : 'MAXISACO'),
-            epsRun ? Number(row.cantidad_pallets) || 0 : 0,
-            row.tipo_polimero || 'Polímero no identificado',
-            getRunScrapKg(row),
-            Number(row.kilos_pellet_maxisaco) || 0,
+              : row.numero_vale || '',
+            'Puerto Montt',
+            tieneVale ? 'Producto Terminado' : 'Producto en proceso',
+            row.observacion || 'A Greenspot',
             getRunMermaKg(row),
             getRunMermaPercent(row),
-            row.estado_stock || '',
-            runDate ? runDate.toISOString() : '',
           ]
         }),
         [],
@@ -934,25 +902,14 @@ export default function DashboardJefatura({ user }) {
             </button>
             <button
               type="button"
-              onClick={exportHistory}
-              disabled={exporting || loading || !supabase}
-              className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-800 px-3 text-sm font-bold text-white hover:bg-emerald-900 disabled:cursor-not-allowed disabled:bg-slate-400 sm:flex-none"
-            >
-              {exporting
-                ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
-                : <Download className="h-4 w-4" aria-hidden="true" />}
-              Exportar Excel
-            </button>
-            <button
-              type="button"
               onClick={exportarReporteCSV}
               disabled={exportingCsv || loading}
-              className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-indigo-800 px-3 text-sm font-bold text-white hover:bg-indigo-900 disabled:cursor-not-allowed disabled:bg-slate-400 sm:flex-none"
+              className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-800 px-3 text-sm font-bold text-white hover:bg-emerald-900 disabled:cursor-not-allowed disabled:bg-slate-400 sm:flex-none"
             >
               {exportingCsv
                 ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
                 : <Download className="h-4 w-4" aria-hidden="true" />}
-              Exportar Reporte Excel / CSV
+              Exportar Excel
             </button>
           </div>
         </header>
@@ -1233,31 +1190,24 @@ export default function DashboardJefatura({ user }) {
                       </div>
                     </article>
                     <article className="rounded-xl bg-white/10 p-4">
-                      <p className="font-bold">Maxisacos y pallets EPS en bodega</p>
+                      <p className="font-bold">Maxisacos en bodega</p>
                       <p className="mt-2 text-2xl font-black">
-                        {formatNumber(stockMaxisacosTotal)} maxisacos · {formatNumber(stockPalletsTotal)} pallets EPS
+                        {formatNumber(stockMaxisacosTotal)} maxisacos
                       </p>
                       <p className="text-sm text-emerald-100">
-                        {formatNumber(sumField(pelletEnBodega, 'kilos_pellet_maxisaco'), 1)} kg totales
+                        {formatNumber(sumField(maxisacosEnBodega, 'kilos_pellet_maxisaco'), 1)} kg totales
                       </p>
                       <div className="mt-3 space-y-1 text-sm text-emerald-100">
                         {stockPorTipo.size
                           ? [...stockPorTipo.entries()].map(([name, stock]) => {
-                            const countParts = []
-                            if (stock.cantidadMaxisacos > 0) {
-                              countParts.push(`${formatNumber(stock.cantidadMaxisacos)} maxisacos`)
-                            }
-                            if (stock.cantidadPallets > 0 || /EPS|PLUMAVIT/i.test(name)) {
-                              countParts.push(`${formatNumber(stock.cantidadPallets)} pallets EPS`)
-                            }
                             return (
-                            <p key={name} className="flex justify-between gap-3">
-                              <span>{name} · {countParts.join(' · ')}</span>
-                              <span className="font-bold">{formatNumber(stock.kilos, 1)} kg</span>
-                            </p>
+                              <p key={name} className="flex justify-between gap-3">
+                                <span>{name} · {formatNumber(stock.cantidadMaxisacos)} maxisacos</span>
+                                <span className="font-bold">{formatNumber(stock.kilos, 1)} kg</span>
+                              </p>
                             )
                           })
-                          : <p>Sin maxisacos ni lotes EPS en bodega.</p>}
+                          : <p>Sin maxisacos en bodega.</p>}
                       </div>
                     </article>
                     <article className="rounded-xl bg-white/10 p-4">
@@ -1284,71 +1234,81 @@ export default function DashboardJefatura({ user }) {
                     </div>
                   </header>
 
-                  {stockPorTipo.size === 0 ? (
-                    <p className="rounded-xl bg-slate-50 p-4 text-sm text-slate-600">
-                      No hay maxisacos ni lotes EPS en bodega para evaluar.
-                    </p>
-                  ) : (
-                    <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-                      {[...stockPorTipo.entries()].map(([polymer, stock]) => {
-                        const critical = stock.kilos < 2500
-                        const optimal = stock.kilos > 2500
-                        const rotationWarning = stock.maxAgeDays !== null && stock.maxAgeDays > 30
-                        const countParts = []
-                        if (stock.cantidadMaxisacos > 0) {
-                          countParts.push(`${formatNumber(stock.cantidadMaxisacos)} maxisaco(s)`)
-                        }
-                        if (stock.cantidadPallets > 0 || /EPS|PLUMAVIT/i.test(polymer)) {
-                          countParts.push(`${formatNumber(stock.cantidadPallets)} pallet(s) EPS`)
-                        }
-                        return (
-                          <article key={polymer} className="rounded-xl border border-slate-200 p-4">
-                            <div className="flex flex-wrap items-start justify-between gap-2">
-                              <h3 className="font-black text-slate-950">{polymer}</h3>
-                              <div className="flex flex-wrap gap-2">
-                                {critical && (
-                                  <span className={`rounded-full px-2.5 py-1 text-xs font-black ${
-                                    stock.kilos <= 0
-                                      ? 'bg-red-100 text-red-900'
-                                      : 'bg-amber-100 text-amber-950'
-                                  }`}>
-                                    Stock Crítico (&lt; 2.500 kg)
-                                  </span>
-                                )}
-                                {optimal && (
-                                  <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-black text-emerald-900">
-                                    Stock Óptimo
-                                  </span>
-                                )}
-                                {!critical && !optimal && (
-                                  <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-black text-slate-700">
-                                    En umbral
-                                  </span>
-                                )}
-                                {rotationWarning && (
-                                  <span className="rounded-full bg-rose-100 px-2.5 py-1 text-xs font-black text-rose-900">
-                                    Baja Rotación (&gt; 30 días)
-                                  </span>
-                                )}
-                              </div>
+                  <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                    {stockPorTipo.size === 0 && (
+                      <p className="rounded-xl bg-slate-50 p-4 text-sm text-slate-600">
+                        No hay maxisacos de pellet en bodega para evaluar.
+                      </p>
+                    )}
+                    {[...stockPorTipo.entries()].map(([polymer, stock]) => {
+                      const critical = stock.kilos < 2500
+                      const optimal = stock.kilos > 2500
+                      const rotationWarning = stock.maxAgeDays !== null && stock.maxAgeDays > 30
+                      return (
+                        <article key={polymer} className="rounded-xl border border-slate-200 p-4">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <h3 className="font-black text-slate-950">{polymer}</h3>
+                            <div className="flex flex-wrap gap-2">
+                              {critical && (
+                                <span className={`rounded-full px-2.5 py-1 text-xs font-black ${
+                                  stock.kilos <= 0
+                                    ? 'bg-red-100 text-red-900'
+                                    : 'bg-amber-100 text-amber-950'
+                                }`}>
+                                  Stock Crítico (&lt; 2.500 kg)
+                                </span>
+                              )}
+                              {optimal && (
+                                <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-black text-emerald-900">
+                                  Stock Óptimo
+                                </span>
+                              )}
+                              {!critical && !optimal && (
+                                <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-black text-slate-700">
+                                  En umbral
+                                </span>
+                              )}
+                              {rotationWarning && (
+                                <span className="rounded-full bg-rose-100 px-2.5 py-1 text-xs font-black text-rose-900">
+                                  Baja Rotación (&gt; 30 días)
+                                </span>
+                              )}
                             </div>
-                            <p className="mt-3 text-2xl font-black text-slate-950">
-                              {formatNumber(stock.kilos, 1)} kg
+                          </div>
+                          <p className="mt-3 text-2xl font-black text-slate-950">
+                            {formatNumber(stock.kilos, 1)} kg
+                          </p>
+                          <p className="text-sm text-slate-600">
+                            {formatNumber(stock.cantidadMaxisacos)} maxisaco(s) en bodega
+                          </p>
+                          {stock.maxAgeDays !== null && (
+                            <p className="mt-2 flex items-center gap-2 text-xs text-slate-500">
+                              <FileClock className="h-4 w-4" aria-hidden="true" />
+                              Antigüedad máxima registrada: {formatNumber(stock.maxAgeDays)} días
                             </p>
-                            <p className="text-sm text-slate-600">
-                              {countParts.join(' · ')} en bodega
-                            </p>
-                            {stock.maxAgeDays !== null && (
-                              <p className="mt-2 flex items-center gap-2 text-xs text-slate-500">
-                                <FileClock className="h-4 w-4" aria-hidden="true" />
-                                Antigüedad máxima registrada: {formatNumber(stock.maxAgeDays)} días
-                              </p>
-                            )}
-                          </article>
-                        )
-                      })}
-                    </div>
-                  )}
+                          )}
+                        </article>
+                      )
+                    })}
+                    <article className="rounded-xl border border-indigo-200 bg-indigo-50 p-4">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <h3 className="font-black text-indigo-950">Pallets de Plumavit (EPS)</h3>
+                        <span className={`rounded-full px-2.5 py-1 text-xs font-black ${
+                          palletsListos.length > 0
+                            ? 'bg-emerald-100 text-emerald-900'
+                            : 'bg-slate-200 text-slate-700'
+                        }`}>
+                          {palletsListos.length > 0 ? 'Stock Disponible' : 'Sin Stock'}
+                        </span>
+                      </div>
+                      <p className="mt-3 text-2xl font-black text-indigo-950">
+                        {formatNumber(palletsListos.length)} pallets
+                      </p>
+                      <p className="text-sm text-slate-700">
+                        {formatNumber(bloquesListos)} bloques de 1 metro
+                      </p>
+                    </article>
+                  </div>
                 </section>
               </div>
             )}

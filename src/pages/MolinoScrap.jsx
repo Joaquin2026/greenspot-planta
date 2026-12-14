@@ -14,6 +14,7 @@ import {
 import { supabase, supabaseConfigurationError } from '../lib/supabaseClient'
 
 const EMPTY_VALUE = ''
+const DAILY_MERMA_STORAGE_KEY = 'greenspot_resumen_mermas_jornada'
 
 const numberFormat = new Intl.NumberFormat('es-CL', {
   maximumFractionDigits: 2,
@@ -21,6 +22,59 @@ const numberFormat = new Intl.NumberFormat('es-CL', {
 
 function formatKg(value) {
   return `${numberFormat.format(Number(value) || 0)} kg`
+}
+
+function getLocalDayKey(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Santiago',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]))
+  return `${values.year}-${values.month}-${values.day}`
+}
+
+function getEmptyDailySummary(fecha = getLocalDayKey()) {
+  return {
+    fecha,
+    molienda: { polimeros: {} },
+    hornoSilo: { corridas: [] },
+  }
+}
+
+function saveMillingDailySummary({ tipoId, tipoNombre, netWeight, kilosRecepcionados }) {
+  const fecha = getLocalDayKey()
+  const savedValue = localStorage.getItem(DAILY_MERMA_STORAGE_KEY)
+  const parsedValue = savedValue ? JSON.parse(savedValue) : null
+  const summary = parsedValue?.fecha === fecha
+    ? parsedValue
+    : getEmptyDailySummary(fecha)
+  const currentPolymer = summary.molienda?.polimeros?.[tipoId] ?? {}
+  const kilosScrapPesados = (Number(currentPolymer.kilosScrapPesados) || 0) + netWeight
+  const referenceKg = Number(kilosRecepcionados) > 0
+    ? Number(kilosRecepcionados)
+    : Number(currentPolymer.kilosRecepcionados) || 0
+  const mermaKg = referenceKg > 0 ? Math.max(0, referenceKg - kilosScrapPesados) : null
+  const mermaPct = referenceKg > 0
+    ? Number(((mermaKg / referenceKg) * 100).toFixed(2))
+    : null
+
+  summary.molienda = {
+    ...summary.molienda,
+    polimeros: {
+      ...summary.molienda?.polimeros,
+      [tipoId]: {
+        tipoNombre,
+        kilosRecepcionados: referenceKg || null,
+        kilosScrapPesados,
+        mermaKg,
+        mermaPct,
+      },
+    },
+  }
+  localStorage.setItem(DAILY_MERMA_STORAGE_KEY, JSON.stringify(summary))
+  return summary
 }
 
 function getErrorMessage(error) {
@@ -92,11 +146,24 @@ export default function MolinoScrap({ user }) {
     () => bins.find((bin) => String(bin.id_bin) === selectedBinId),
     [bins, selectedBinId],
   )
+  const selectedTipo = useMemo(
+    () => tiposResiduo.find((tipo) => String(tipo.id_tipo_residuo) === selectedTipoId),
+    [selectedTipoId, tiposResiduo],
+  )
 
   const tare = Number(selectedBin?.tara_kg) || 0
   const grossWeight = Number(pesoBruto)
   const netWeight = pesoBruto === EMPTY_VALUE ? null : grossWeight - tare
   const weightIsValid = Number.isFinite(grossWeight) && grossWeight > tare
+  const kilosRecepcionadosReferencia = Number(
+    selectedTipo?.kilos_recibidos || selectedTipo?.kilos_teoricos_aceptados || 0,
+  )
+  const mermaMoliendaPct = kilosRecepcionadosReferencia > 0 && weightIsValid
+    ? Number((Math.max(0, kilosRecepcionadosReferencia - netWeight) / kilosRecepcionadosReferencia * 100).toFixed(2))
+    : null
+  const aprovechamientoMoliendaPct = kilosRecepcionadosReferencia > 0 && weightIsValid
+    ? Number(((netWeight / kilosRecepcionadosReferencia) * 100).toFixed(2))
+    : null
 
   const cargarDatos = useCallback(async () => {
     if (!supabase) {
@@ -345,12 +412,26 @@ export default function MolinoScrap({ user }) {
     setPesoBruto(EMPTY_VALUE)
 
     const refreshError = await refreshAfterSave()
+    let localSummaryError = ''
+    try {
+      saveMillingDailySummary({
+        tipoId: String(selectedTipoId),
+        tipoNombre: selectedTipo?.nombre ?? 'Polímero',
+        netWeight,
+        kilosRecepcionados: kilosRecepcionadosReferencia,
+      })
+    } catch (storageError) {
+      localSummaryError = getErrorMessage(storageError)
+    }
+
     if (auditError) {
       setError(
-        `El pesaje y el bin se guardaron, pero falló el registro de auditoría: ${getErrorMessage(auditError)}${refreshError ? ` Además, falló la actualización de la lista: ${refreshError}` : ''}`,
+        `El pesaje y el bin se guardaron, pero falló el registro de auditoría: ${getErrorMessage(auditError)}${refreshError ? ` Además, falló la actualización de la lista: ${refreshError}` : ''}${localSummaryError ? ` No se pudo guardar el resumen diario local: ${localSummaryError}` : ''}`,
       )
     } else if (refreshError) {
-      setError(`El pesaje y el bin se guardaron, pero no se pudo actualizar la lista: ${refreshError}`)
+      setError(`El pesaje y el bin se guardaron, pero no se pudo actualizar la lista: ${refreshError}${localSummaryError ? ` No se pudo guardar el resumen diario local: ${localSummaryError}` : ''}`)
+    } else if (localSummaryError) {
+      setError(`El pesaje se guardó, pero no se pudo guardar el resumen diario local: ${localSummaryError}`)
     } else {
       setNotice('Pesaje registrado y bin marcado como CARGADO.')
     }
@@ -546,19 +627,31 @@ export default function MolinoScrap({ user }) {
                 )}
               </div>
 
-              <div className="rounded-xl bg-slate-50 p-4">
+              <div className={`rounded-xl border-2 p-4 ${
+                selectedBin && pesoBruto
+                  ? weightIsValid ? 'border-emerald-300 bg-emerald-50' : 'border-red-300 bg-red-50'
+                  : 'border-slate-200 bg-slate-50'
+              }`}>
                 <p className="flex items-center gap-2 text-sm text-slate-600">
                   <Weight className="h-4 w-4" aria-hidden="true" />
-                  Peso neto estimado
+                  Peso neto scrap (peso bruto − tara)
                 </p>
                 <p className={`mt-1 text-2xl font-bold ${
-                  netWeight !== null && netWeight > 0 ? 'text-emerald-800' : 'text-slate-500'
+                  weightIsValid ? 'text-emerald-800' : selectedBin && pesoBruto ? 'text-red-800' : 'text-slate-500'
                 }`}>
                   {netWeight === null ? '—' : formatKg(netWeight)}
                 </p>
                 {selectedBin && (
                   <p className="mt-1 text-xs text-slate-500">
                     Peso bruto menos tara del bin ({formatKg(tare)})
+                  </p>
+                )}
+                {mermaMoliendaPct !== null && (
+                  <p className="mt-3 rounded-lg bg-white/80 p-3 text-sm font-semibold text-slate-800">
+                    Aprovechamiento de molienda: {aprovechamientoMoliendaPct}% · Merma estimada: {mermaMoliendaPct}%
+                    <span className="mt-1 block text-xs font-normal text-slate-600">
+                      Referencia recepcionada del polímero: {formatKg(kilosRecepcionadosReferencia)}
+                    </span>
                   </p>
                 )}
               </div>

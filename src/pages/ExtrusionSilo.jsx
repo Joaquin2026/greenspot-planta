@@ -16,9 +16,73 @@ import { supabase, supabaseConfigurationError } from '../lib/supabaseClient'
 
 const colors = ['Negro', 'Gris', 'Azul', 'Natural']
 const numberFormat = new Intl.NumberFormat('es-CL', { maximumFractionDigits: 2 })
+const DAILY_MERMA_STORAGE_KEY = 'greenspot_resumen_mermas_jornada'
+const DEFAULT_LIMITE_MERMA_PORCENTAJE = 8
 
 function formatKg(value) {
   return `${numberFormat.format(Number(value) || 0)} kg`
+}
+
+function getLocalDayKey(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Santiago',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]))
+  return `${values.year}-${values.month}-${values.day}`
+}
+
+function getEmptyDailySummary(fecha = getLocalDayKey()) {
+  return {
+    fecha,
+    molienda: { polimeros: {} },
+    hornoSilo: { corridas: [] },
+  }
+}
+
+function loadDailyMermaSummary() {
+  try {
+    const savedSummary = localStorage.getItem(DAILY_MERMA_STORAGE_KEY)
+    if (!savedSummary) return { summary: getEmptyDailySummary(), error: '' }
+
+    const parsedSummary = JSON.parse(savedSummary)
+    if (!parsedSummary || typeof parsedSummary !== 'object' || Array.isArray(parsedSummary)) {
+      throw new Error('El resumen local de mermas tiene un formato no válido.')
+    }
+    return {
+      summary: parsedSummary.fecha === getLocalDayKey()
+        ? parsedSummary
+        : getEmptyDailySummary(),
+      error: '',
+    }
+  } catch (loadError) {
+    return {
+      summary: getEmptyDailySummary(),
+      error: `No se pudo cargar el resumen local de mermas: ${getErrorMessage(loadError)}`,
+    }
+  }
+}
+
+function saveExtrusionDailySummary(run) {
+  const fecha = getLocalDayKey()
+  const savedSummary = localStorage.getItem(DAILY_MERMA_STORAGE_KEY)
+  const parsedSummary = savedSummary ? JSON.parse(savedSummary) : null
+  const summary = parsedSummary?.fecha === fecha
+    ? parsedSummary
+    : getEmptyDailySummary(fecha)
+  const corridas = Array.isArray(summary.hornoSilo?.corridas) ? summary.hornoSilo.corridas : []
+
+  summary.hornoSilo = {
+    ...summary.hornoSilo,
+    corridas: [
+      ...corridas.filter((item) => String(item.idCorrida) !== String(run.idCorrida)),
+      run,
+    ],
+  }
+  localStorage.setItem(DAILY_MERMA_STORAGE_KEY, JSON.stringify(summary))
+  return summary
 }
 
 function getErrorMessage(error) {
@@ -79,6 +143,9 @@ export default function ExtrusionSilo({ user }) {
   const [colorPellet, setColorPellet] = useState('Negro')
   const [causalTecnica, setCausalTecnica] = useState('')
   const [ultimoValeEmitido, setUltimoValeEmitido] = useState(null)
+  const [storedDailySummary] = useState(loadDailyMermaSummary)
+  const [resumenMermasJornada, setResumenMermasJornada] = useState(storedDailySummary.summary)
+  const [dailySummaryLoadError] = useState(storedDailySummary.error)
   const [loading, setLoading] = useState(true)
   const [savingRun, setSavingRun] = useState(false)
   const [cerrandoMaxisaco, setCerrandoMaxisaco] = useState(false)
@@ -113,14 +180,47 @@ export default function ExtrusionSilo({ user }) {
     ? Number(siloActivo.kilos_scrap_alimentados) || 0
     : binsLoadedForActiveRun ? kilosEnBinsVolcados : 0
   const pesoPellet = Number(kilosPelletMaxisaco)
-  const mermaReal = kilosAlimentados > 0 && kilosPelletMaxisaco !== ''
-    ? ((kilosAlimentados - pesoPellet) / kilosAlimentados) * 100
+  const limiteCandidate = Number(tipoMaterial?.limite_merma_tolerada)
+  const limiteMermaTolerada = Number.isFinite(limiteCandidate) && limiteCandidate >= 0
+    ? limiteCandidate
+    : DEFAULT_LIMITE_MERMA_PORCENTAJE
+  const mermaKg = kilosAlimentados > 0 && kilosPelletMaxisaco !== ''
+    ? Math.max(0, kilosAlimentados - pesoPellet)
     : null
-  const mermaAnomala = mermaReal !== null && (mermaReal < 0 || mermaReal > 35)
-  const mermaRequiereCausal = mermaReal !== null && mermaReal > 8
+  const mermaReal = mermaKg !== null && kilosAlimentados > 0
+    ? Number(((mermaKg / kilosAlimentados) * 100).toFixed(2))
+    : null
+  const mermaAnomala = mermaReal !== null && (pesoPellet > kilosAlimentados || mermaReal > 35)
+  const mermaRequiereCausal = mermaReal !== null && mermaReal > limiteMermaTolerada
   const pesoPelletValido = Number.isFinite(pesoPellet)
     && pesoPellet > 0
     && pesoPellet <= kilosAlimentados
+  const moliendaJornada = Object.values(resumenMermasJornada.molienda?.polimeros ?? {})
+  const moliendaConReferencia = moliendaJornada.filter(
+    (registro) => registro.mermaKg !== null && Number.isFinite(Number(registro.mermaKg)),
+  )
+  const moliendaMermaJornada = moliendaConReferencia.reduce(
+    (total, registro) => total + Number(registro.mermaKg),
+    0,
+  )
+  const corridasHornoJornada = Array.isArray(resumenMermasJornada.hornoSilo?.corridas)
+    ? resumenMermasJornada.hornoSilo.corridas
+    : []
+  const hornoMermaJornada = corridasHornoJornada.reduce(
+    (total, corrida) => total + (Number(corrida.mermaKg) || 0),
+    0,
+  )
+  const puntoCriticoJornada = moliendaConReferencia.length && corridasHornoJornada.length
+    ? moliendaMermaJornada > hornoMermaJornada
+      ? 'Molienda'
+      : hornoMermaJornada > moliendaMermaJornada
+        ? 'Horno/Silo'
+        : 'Molienda y Horno/Silo (igual merma)'
+    : moliendaConReferencia.length
+      ? 'Molienda (único proceso con referencia)'
+      : corridasHornoJornada.length
+        ? 'Horno/Silo (Molienda sin referencia recepcionada)'
+        : 'Sin datos de merma cerrados hoy'
 
   const cargarDatos = useCallback(async ({ silent = false } = {}) => {
     if (!supabase) {
@@ -549,22 +649,22 @@ export default function ExtrusionSilo({ user }) {
       maxisacoActivo.kilos_scrap_alimentados || maxisacoActivo.kilos_scrap_entrada || 0,
     )
     const pelletFinal = Number(kilosPelletMaxisaco)
-    const mermaKg = Number((scrapTotal - pelletFinal).toFixed(2))
+    const mermaKg = Number(Math.max(0, scrapTotal - pelletFinal).toFixed(2))
     const mermaPorcentaje = scrapTotal > 0
       ? Number(((mermaKg / scrapTotal) * 100).toFixed(2))
       : 0
 
     if (pelletFinal > scrapTotal || mermaPorcentaje > 35) {
       const anomalyReason = pelletFinal > scrapTotal
-        ? 'El peso de pellet supera los kilos de scrap alimentados, por lo que la merma es negativa.'
+        ? 'El peso de pellet supera los kilos de scrap alimentados.'
         : 'La merma supera el límite operativo de 35%.'
       const confirmed = window.confirm(
         `ADVERTENCIA: ${anomalyReason}\nMerma calculada: ${numberFormat.format(mermaPorcentaje)}%. ¿Confirmas que los pesos son correctos y deseas cerrar el maxisaco?`,
       )
       if (!confirmed) return
     }
-    if (mermaPorcentaje > 8 && !causalTecnica.trim()) {
-      setError('La merma supera el 8%. Ingresa la causal técnica antes de cerrar.')
+    if (mermaPorcentaje > limiteMermaTolerada && !causalTecnica.trim()) {
+      setError(`La merma supera la tolerancia de ${limiteMermaTolerada}%. Ingresa la causal técnica antes de cerrar.`)
       return
     }
 
@@ -611,6 +711,24 @@ export default function ExtrusionSilo({ user }) {
       setColorPellet('Negro')
       setCausalTecnica('')
 
+      let localSummaryError = ''
+      try {
+        const dailySummary = saveExtrusionDailySummary({
+          idCorrida: corridaCerrada.id_corrida,
+          vale: corridaCerrada.numero_vale,
+          material: tipoMaterial.nombre,
+          entradaKg: scrapTotal,
+          salidaKg: pelletFinal,
+          mermaKg,
+          mermaPct: mermaPorcentaje,
+          limiteMermaPct: limiteMermaTolerada,
+          fecha: new Date().toISOString(),
+        })
+        setResumenMermasJornada(dailySummary)
+      } catch (storageError) {
+        localSummaryError = getErrorMessage(storageError)
+      }
+
       let auditMessage = ''
       try {
         const { error: auditError } = await supabase
@@ -628,10 +746,11 @@ export default function ExtrusionSilo({ user }) {
       }
 
       const reloaded = await cargarDatos({ silent: true })
-      if (auditMessage || !reloaded) {
+      if (auditMessage || !reloaded || localSummaryError) {
         const messages = []
         if (auditMessage) messages.push(`Lote cerrado, pero falló la auditoría: ${auditMessage}`)
         if (!reloaded) messages.push('Lote cerrado, pero no se pudo recargar el estado de la estación.')
+        if (localSummaryError) messages.push(`Lote cerrado, pero no se pudo guardar el resumen diario local: ${localSummaryError}`)
         setError(messages.join(' '))
       } else {
         setNotice(`${corridaCerrada.numero_vale} cerrado y enviado a bodega.`)
@@ -731,10 +850,10 @@ export default function ExtrusionSilo({ user }) {
           </p>
         </header>
 
-        {error && (
+        {(error || dailySummaryLoadError) && (
           <div role="alert" className="flex gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
             <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
-            <p>{error}</p>
+            <p>{error || dailySummaryLoadError}</p>
           </div>
         )}
         {notice && (
@@ -743,6 +862,46 @@ export default function ExtrusionSilo({ user }) {
             <p>{notice}</p>
           </div>
         )}
+
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+          <div className="mb-4">
+            <h2 className="text-lg font-bold">Balance de merma de hoy</h2>
+            <p className="mt-1 text-sm text-slate-600">
+              Resumen local del día · {resumenMermasJornada.fecha}
+            </p>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <article className="rounded-xl border border-amber-200 bg-amber-50 p-4">
+              <p className="text-sm font-bold text-amber-950">Merma en Molienda</p>
+              <p className="mt-1 text-xl font-black text-amber-950">
+                {moliendaConReferencia.length ? formatKg(moliendaMermaJornada) : 'No disponible'}
+              </p>
+              <p className="mt-1 text-xs text-amber-900">
+                {moliendaConReferencia.length
+                  ? `Referencia recepcionada disponible en ${moliendaConReferencia.length} polímero(s).`
+                  : 'No hay kilos recepcionados disponibles para comparar.'}
+              </p>
+            </article>
+            <article className="rounded-xl border border-rose-200 bg-rose-50 p-4">
+              <p className="text-sm font-bold text-rose-950">Merma en Horno / Silo</p>
+              <p className="mt-1 text-xl font-black text-rose-950">
+                {corridasHornoJornada.length ? formatKg(hornoMermaJornada) : 'Sin cierres hoy'}
+              </p>
+              <p className="mt-1 text-xs text-rose-900">
+                {corridasHornoJornada.length
+                  ? `${corridasHornoJornada.length} lote(s) cerrados hoy.`
+                  : 'La merma aparecerá al cerrar un lote.'}
+              </p>
+            </article>
+            <article className="rounded-xl border border-slate-300 bg-slate-50 p-4">
+              <p className="text-sm font-bold text-slate-700">Punto crítico del día</p>
+              <p className="mt-1 text-base font-black text-slate-950">{puntoCriticoJornada}</p>
+              <p className="mt-1 text-xs text-slate-600">
+                Comparación por kilos de merma cuantificables.
+              </p>
+            </article>
+          </div>
+        </section>
 
         {ultimoValeEmitido && (
           <section
@@ -1032,8 +1191,37 @@ export default function ExtrusionSilo({ user }) {
                             ? 'border-2 border-red-500 bg-red-50 text-red-900'
                             : 'bg-emerald-50 text-emerald-900'
                         }`}>
-                          <p className="text-sm font-semibold">Merma real calculada</p>
-                          <p className="mt-1 text-3xl font-black">{numberFormat.format(mermaReal)}%</p>
+                          <div className="grid gap-3 sm:grid-cols-3">
+                            <article className="rounded-lg bg-white/80 p-3">
+                              <p className="text-xs font-bold uppercase text-slate-600">Entrada Horno</p>
+                              <p className="mt-1 text-lg font-black text-slate-950">{formatKg(kilosAlimentados)} de scrap</p>
+                            </article>
+                            <article className="rounded-lg bg-white/80 p-3">
+                              <p className="text-xs font-bold uppercase text-slate-600">Salida Silo</p>
+                              <p className="mt-1 text-lg font-black text-slate-950">{formatKg(pesoPellet)} de pellet ensacado</p>
+                            </article>
+                            <article className="rounded-lg bg-white/80 p-3">
+                              <p className="text-xs font-bold uppercase text-slate-600">Merma Horno + Silo</p>
+                              <p className="mt-1 text-lg font-black text-slate-950">
+                                {formatKg(mermaKg)} · {numberFormat.format(mermaReal)}%
+                              </p>
+                            </article>
+                          </div>
+                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-sm font-semibold">Tolerancia del polímero: {limiteMermaTolerada}%</p>
+                            <span className={`rounded-full px-3 py-1 text-xs font-black ${
+                              mermaReal <= limiteMermaTolerada
+                                ? 'bg-emerald-200 text-emerald-950'
+                                : 'bg-red-200 text-red-950'
+                            }`}>
+                              {mermaReal <= limiteMermaTolerada ? 'Dentro de tolerancia' : 'Merma crítica'}
+                            </span>
+                          </div>
+                          {mermaReal > limiteMermaTolerada && (
+                            <p role="alert" className="mt-2 font-bold">
+                              Merma crítica: revisar temperatura de horno o purga de silo.
+                            </p>
+                          )}
                           {mermaAnomala && (
                             <p className="mt-2 font-bold">
                               Valor anómalo: se solicitará confirmación antes del cierre.
@@ -1041,7 +1229,9 @@ export default function ExtrusionSilo({ user }) {
                           )}
                           {mermaRequiereCausal && (
                             <div className="mt-3 space-y-2">
-                              <p className="font-bold">La merma supera el 8%. Registra la causal técnica.</p>
+                              <p className="font-bold">
+                                La merma supera la tolerancia de {limiteMermaTolerada}%. Registra la causal técnica.
+                              </p>
                               <label htmlFor="causal_tecnica" className="block text-sm font-bold">
                                 Causal técnica
                                 <textarea

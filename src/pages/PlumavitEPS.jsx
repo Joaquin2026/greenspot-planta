@@ -10,6 +10,11 @@ import {
 } from 'lucide-react'
 import { supabase, supabaseConfigurationError } from '../lib/supabaseClient'
 
+const BLOQUES_POR_PALLET = 9
+const PESO_BLOQUE_EPS_KG = 20
+const LIMITE_MERMA_PORCENTAJE = 8
+const MERMAS_PALLET_STORAGE_KEY = 'greenspot_eps_pallet_mermas'
+
 function isMissingTable(error) {
   return error?.code === '42P01'
     || error?.code === 'PGRST205'
@@ -24,6 +29,28 @@ function getErrorMessage(error) {
 
 function palletCode(sequence) {
   return `PALLET-EPS-${String(sequence).padStart(2, '0')}`
+}
+
+function formatKg(value) {
+  return `${new Intl.NumberFormat('es-CL', { maximumFractionDigits: 2 }).format(value)} kg`
+}
+
+function loadStoredMermas() {
+  try {
+    const savedMermas = localStorage.getItem(MERMAS_PALLET_STORAGE_KEY)
+    if (!savedMermas) return { mermas: {}, error: '' }
+
+    const parsedMermas = JSON.parse(savedMermas)
+    if (!parsedMermas || typeof parsedMermas !== 'object' || Array.isArray(parsedMermas)) {
+      throw new Error('El historial local de mermas tiene un formato no válido.')
+    }
+    return { mermas: parsedMermas, error: '' }
+  } catch (loadError) {
+    return {
+      mermas: {},
+      error: `No se pudo cargar el historial local de mermas: ${getErrorMessage(loadError)}`,
+    }
+  }
 }
 
 function getLoggedInUserName(fallbackName) {
@@ -83,6 +110,10 @@ export default function PlumavitEPS({ user }) {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [palletVale, setPalletVale] = useState(null)
+  const [pesoRealPallet, setPesoRealPallet] = useState('')
+  const [storedMermas] = useState(loadStoredMermas)
+  const [mermasPallet, setMermasPallet] = useState(storedMermas.mermas)
+  const [localMermasError] = useState(storedMermas.error)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
 
@@ -90,6 +121,14 @@ export default function PlumavitEPS({ user }) {
     () => palletsEnProceso.find((pallet) => String(pallet.id_pallet) === selectedPalletId) ?? null,
     [palletsEnProceso, selectedPalletId],
   )
+  const pesoEsperadoPallet = PESO_BLOQUE_EPS_KG * BLOQUES_POR_PALLET
+  const mermaKg = Math.max(0, pesoEsperadoPallet - Number(pesoRealPallet || 0))
+  const mermaPorcentaje = pesoEsperadoPallet > 0
+    ? Number(((mermaKg / pesoEsperadoPallet) * 100).toFixed(2))
+    : 0
+  const palletValeMerma = palletVale
+    ? mermasPallet[palletVale.codigo_pallet]
+    : null
 
   async function cargarPallets({ showLoading = true } = {}) {
     if (!supabase) {
@@ -259,6 +298,7 @@ export default function PlumavitEPS({ user }) {
       setNextPalletNumber(sequence + 1)
       setPalletsEnProceso((current) => [...current, newPallet].sort(sortByIdAscending))
       setSelectedPalletId(String(newPallet.id_pallet))
+      setPesoRealPallet('')
       setNotice(tableAvailable
         ? `${newPallet.codigo_pallet} creado y seleccionado.`
         : `${newPallet.codigo_pallet} creado en esta pantalla; la tabla no está disponible y no se conservará al recargar.`)
@@ -269,6 +309,7 @@ export default function PlumavitEPS({ user }) {
         setNextPalletNumber((Number(createdPallet.id_pallet) || 0) + 1)
         setPalletsEnProceso((current) => [...current, createdPallet].sort(sortByIdAscending))
         setSelectedPalletId(String(createdPallet.id_pallet))
+        setPesoRealPallet('')
         setError(
           `${createdPallet.codigo_pallet} fue creado, pero no se pudo registrar la auditoría: ${getErrorMessage(createError)}`,
         )
@@ -280,7 +321,7 @@ export default function PlumavitEPS({ user }) {
     }
   }
 
-  async function persistPallet(updatedPallet, successMessage, audit = false) {
+  async function persistPallet(updatedPallet, successMessage, audit = false, palletMerma = null) {
     if (!selectedPallet || saving) return
     if (!supabase) {
       setError(supabaseConfigurationError)
@@ -326,12 +367,31 @@ export default function PlumavitEPS({ user }) {
         }
       }
 
+      let localStorageError = null
+      if (palletMerma) {
+        const updatedMermas = {
+          ...mermasPallet,
+          [updatedPallet.codigo_pallet]: palletMerma,
+        }
+        setMermasPallet(updatedMermas)
+        try {
+          localStorage.setItem(MERMAS_PALLET_STORAGE_KEY, JSON.stringify(updatedMermas))
+        } catch (storageError) {
+          localStorageError = storageError
+        }
+      }
+
       updateLocalPallet(updatedPallet)
       setNotice(tableAvailable
         ? successMessage
         : `${successMessage} Solo está guardado en esta pantalla porque la tabla no está disponible.`)
 
       if (tableAvailable) await cargarPallets({ showLoading: false })
+      if (localStorageError) {
+        setError(
+          `${updatedPallet.codigo_pallet} se cerró, pero el resumen de merma no se pudo guardar localmente: ${getErrorMessage(localStorageError)}`,
+        )
+      }
     } catch (saveError) {
       if (updateSaved) updateLocalPallet(updatedPallet)
       setError(`No se pudo guardar ${selectedPallet.codigo_pallet}: ${getErrorMessage(saveError)}`)
@@ -343,21 +403,61 @@ export default function PlumavitEPS({ user }) {
   function handleAddBlock() {
     if (!selectedPallet || selectedPallet.estado !== 'EN_PROCESO' || saving) return
 
-    const bloquesActuales = Math.min(Number(selectedPallet.bloques_actuales) + 1, 9)
+    const bloquesActuales = Math.min(Number(selectedPallet.bloques_actuales) + 1, BLOQUES_POR_PALLET)
     const updatedPallet = {
       ...selectedPallet,
       bloques_actuales: bloquesActuales,
-      estado: bloquesActuales === 9 ? 'COMPLETO' : 'EN_PROCESO',
-      fecha_cierre: bloquesActuales === 9 ? new Date().toISOString() : null,
-      operario_cierre: bloquesActuales === 9
-        ? getLoggedInUserName(user?.nombre_completo)
-        : null,
+      estado: 'EN_PROCESO',
+      fecha_cierre: null,
+      operario_cierre: null,
     }
 
-    const message = bloquesActuales === 9
-      ? `${selectedPallet.codigo_pallet} completado. Listo para traslado por puerta interna a Bodega Exterior.`
-      : `${selectedPallet.codigo_pallet} actualizado: ${bloquesActuales} de 9 bloques.`
+    const message = bloquesActuales === BLOQUES_POR_PALLET
+      ? `${selectedPallet.codigo_pallet} alcanzó 9 bloques. Ingresa el peso real para confirmar el cierre.`
+      : `${selectedPallet.codigo_pallet} actualizado: ${bloquesActuales} de ${BLOQUES_POR_PALLET} bloques.`
     persistPallet(updatedPallet, message)
+  }
+
+  function handleClosePallet() {
+    if (
+      !selectedPallet
+      || selectedPallet.estado !== 'EN_PROCESO'
+      || Number(selectedPallet.bloques_actuales) !== BLOQUES_POR_PALLET
+      || saving
+    ) return
+
+    const pesoReal = Number(pesoRealPallet)
+    if (!Number.isFinite(pesoReal) || pesoReal <= 0) {
+      setError('Ingresa un peso real del pallet mayor a 0 kg antes de confirmar el cierre.')
+      return
+    }
+
+    const merma = Math.max(0, pesoEsperadoPallet - Number(pesoRealPallet || 0))
+    const porcentajeMerma = pesoEsperadoPallet > 0
+      ? Number(((merma / pesoEsperadoPallet) * 100).toFixed(2))
+      : 0
+    const palletMerma = {
+      pesoBloqueKg: PESO_BLOQUE_EPS_KG,
+      bloques: BLOQUES_POR_PALLET,
+      pesoEsperadoKg: pesoEsperadoPallet,
+      pesoRealKg: pesoReal,
+      mermaKg: merma,
+      mermaPorcentaje: porcentajeMerma,
+      limiteMermaPorcentaje: LIMITE_MERMA_PORCENTAJE,
+    }
+    const updatedPallet = {
+      ...selectedPallet,
+      estado: 'COMPLETO',
+      fecha_cierre: new Date().toISOString(),
+      operario_cierre: getLoggedInUserName(user?.nombre_completo),
+    }
+
+    persistPallet(
+      updatedPallet,
+      `${selectedPallet.codigo_pallet} completado. Listo para traslado por puerta interna a Bodega Exterior.`,
+      false,
+      palletMerma,
+    )
   }
 
   function handleSavePartial() {
@@ -416,10 +516,10 @@ export default function PlumavitEPS({ user }) {
           </div>
         )}
 
-        {error && (
+        {(error || localMermasError) && (
           <div role="alert" className="flex gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
             <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
-            <p>{error}</p>
+            <p>{error || localMermasError}</p>
           </div>
         )}
 
@@ -460,6 +560,25 @@ export default function PlumavitEPS({ user }) {
                       {palletVale.bloques_actuales} de 9 bloques prensados (1m)
                     </dd>
                   </div>
+                  {palletValeMerma && (
+                    <div className="rounded-xl bg-white/80 p-4 sm:col-span-2">
+                      <dt className="text-sm font-bold uppercase text-slate-600">Balance de peso y merma</dt>
+                      <dd className="mt-2 text-sm font-semibold">
+                        Peso Esperado (9 bloques de 1 m): {formatKg(palletValeMerma.pesoEsperadoKg)}
+                        {' | '}Peso Real: {formatKg(palletValeMerma.pesoRealKg)}
+                        {' | '}Merma: {formatKg(palletValeMerma.mermaKg)} ({palletValeMerma.mermaPorcentaje}%)
+                      </dd>
+                      <dd className={`mt-2 inline-flex rounded-full px-3 py-1 text-xs font-bold ${
+                        palletValeMerma.mermaPorcentaje <= palletValeMerma.limiteMermaPorcentaje
+                          ? 'bg-emerald-200 text-emerald-950'
+                          : 'bg-red-200 text-red-950'
+                      }`}>
+                        {palletValeMerma.mermaPorcentaje <= palletValeMerma.limiteMermaPorcentaje
+                          ? `Merma dentro del límite (≤ ${palletValeMerma.limiteMermaPorcentaje}%)`
+                          : `Merma sobre el límite (> ${palletValeMerma.limiteMermaPorcentaje}%)`}
+                      </dd>
+                    </div>
+                  )}
                   <div className="rounded-xl bg-white/80 p-4">
                     <dt className="text-sm font-bold uppercase text-slate-600">Fecha y Hora de Cierre</dt>
                     <dd className="mt-1 text-lg font-black">{formatLocalDate(palletVale.fecha_cierre)}</dd>
@@ -528,6 +647,7 @@ export default function PlumavitEPS({ user }) {
                             type="button"
                             onClick={() => {
                               setSelectedPalletId(String(pallet.id_pallet))
+                              setPesoRealPallet('')
                               setError('')
                               setNotice('')
                             }}
@@ -568,19 +688,81 @@ export default function PlumavitEPS({ user }) {
                   <BlockMeter blocks={selectedPallet.bloques_actuales} />
 
                   <div className="mt-5 space-y-3">
-                    <button
-                      type="button"
-                      onClick={handleAddBlock}
-                      disabled={saving}
-                      className="flex min-h-16 w-full items-center justify-center gap-2 rounded-xl bg-indigo-800 px-5 text-lg font-bold text-white transition hover:bg-indigo-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-800 disabled:cursor-not-allowed disabled:bg-slate-400"
-                    >
-                      {saving ? (
-                        <LoaderCircle className="h-6 w-6 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Plus className="h-6 w-6" aria-hidden="true" />
-                      )}
-                      +1 Bloque Prensado (1m)
-                    </button>
+                    {Number(selectedPallet.bloques_actuales) === BLOQUES_POR_PALLET ? (
+                      <div className="space-y-4 rounded-xl border-2 border-indigo-200 bg-white p-4">
+                        <div>
+                          <label htmlFor="peso_real_pallet" className="mb-2 block text-sm font-semibold">
+                            Peso real del pallet en báscula (kg)
+                          </label>
+                          <input
+                            id="peso_real_pallet"
+                            name="peso_real_pallet"
+                            type="number"
+                            inputMode="decimal"
+                            min="0.001"
+                            step="any"
+                            required
+                            value={pesoRealPallet}
+                            onChange={(event) => {
+                              setPesoRealPallet(event.target.value)
+                              setError('')
+                            }}
+                            placeholder="Ingresa el peso medido"
+                            className="min-h-14 w-full rounded-xl border border-slate-300 px-4 text-xl font-bold outline-none focus:border-indigo-700 focus:ring-2 focus:ring-indigo-700/20"
+                          />
+                        </div>
+                        <section className={`rounded-xl border p-4 ${
+                          mermaPorcentaje <= LIMITE_MERMA_PORCENTAJE
+                            ? 'border-emerald-300 bg-emerald-50'
+                            : 'border-red-300 bg-red-50'
+                        }`}>
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <h3 className="font-bold">Balance del pallet</h3>
+                            <span className={`rounded-full px-3 py-1 text-xs font-bold ${
+                              mermaPorcentaje <= LIMITE_MERMA_PORCENTAJE
+                                ? 'bg-emerald-200 text-emerald-950'
+                                : 'bg-red-200 text-red-950'
+                            }`}>
+                              {mermaPorcentaje <= LIMITE_MERMA_PORCENTAJE
+                                ? `Merma dentro del límite (≤ ${LIMITE_MERMA_PORCENTAJE}%)`
+                                : `Merma sobre el límite (> ${LIMITE_MERMA_PORCENTAJE}%)`}
+                            </span>
+                          </div>
+                          <p className="mt-3 text-sm font-semibold">
+                            Peso Esperado (9 bloques de 1 m): {formatKg(pesoEsperadoPallet)}
+                            {' | '}Peso Real: {formatKg(Number(pesoRealPallet || 0))}
+                            {' | '}Merma: {formatKg(mermaKg)} ({mermaPorcentaje}%)
+                          </p>
+                        </section>
+                        <button
+                          type="button"
+                          onClick={handleClosePallet}
+                          disabled={saving || !pesoRealPallet || Number(pesoRealPallet) <= 0}
+                          className="flex min-h-14 w-full items-center justify-center gap-2 rounded-xl bg-indigo-800 px-5 text-base font-bold text-white transition hover:bg-indigo-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-800 disabled:cursor-not-allowed disabled:bg-slate-400"
+                        >
+                          {saving ? (
+                            <LoaderCircle className="h-5 w-5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
+                          )}
+                          Confirmar cierre del pallet
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleAddBlock}
+                        disabled={saving}
+                        className="flex min-h-16 w-full items-center justify-center gap-2 rounded-xl bg-indigo-800 px-5 text-lg font-bold text-white transition hover:bg-indigo-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-800 disabled:cursor-not-allowed disabled:bg-slate-400"
+                      >
+                        {saving ? (
+                          <LoaderCircle className="h-6 w-6 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Plus className="h-6 w-6" aria-hidden="true" />
+                        )}
+                        +1 Bloque Prensado (1m)
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleSavePartial}

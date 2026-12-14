@@ -17,8 +17,9 @@ const initialForm = {
   id_tipo_residuo: '',
   patente_camion: '',
   estado_recepcion: 'APROBADO',
-  kilos_lote_total: '',
-  kilos_recibidos: '',
+  cantidad_total: '',
+  cantidad_rechazada_vertedero: '0',
+  peso_unitario_kg: '',
   ubicacion_patio_rechazo: 'Zona Cuarentena Patio',
   motivo_rechazo: '',
   observacion_rechazo: '',
@@ -38,6 +39,16 @@ const numberFormat = new Intl.NumberFormat('es-CL', {
 
 function formatKg(value) {
   return `${numberFormat.format(value)} kg`
+}
+
+function getKilosGuia(guia) {
+  const aceptados = Number(guia.kilos_teoricos_aceptados || guia.kilos_recibidos || 0)
+  const rechazados = Number(guia.kilos_teoricos_rechazados || guia.kilos_rechazados || 0)
+  const total = guia.kilos_totales_guia == null
+    ? aceptados + rechazados
+    : Number(guia.kilos_totales_guia) || 0
+
+  return { aceptados, rechazados, total }
 }
 
 function formatFolioInterno(id) {
@@ -66,20 +77,41 @@ export default function RecepcionPatio({ user }) {
     [form.id_tipo_residuo, tiposResiduo],
   )
 
-  const kilosLoteTotal = Number(form.kilos_lote_total) || 0
-  const pesoUnitario = Number(tipoSeleccionado?.peso_teorico_unidad_kg) || 0
-  const kilosAceptados = form.estado_recepcion === 'RECHAZO_TOTAL'
+  const cantidadTotal = Number(form.cantidad_total) || 0
+  const cantidadRechazadaIngresada = Number(form.cantidad_rechazada_vertedero) || 0
+  const cantidadAceptada = form.estado_recepcion === 'APROBADO'
+    ? cantidadTotal
+    : form.estado_recepcion === 'RECHAZO_TOTAL'
+      ? 0
+      : Math.max(0, cantidadTotal - cantidadRechazadaIngresada)
+  const cantidadRechazada = form.estado_recepcion === 'APROBADO'
     ? 0
-    : form.estado_recepcion === 'RECHAZO_PARCIAL'
-      ? Number(form.kilos_recibidos) || 0
-      : kilosLoteTotal
-  const kilosRechazados = Math.max(0, kilosLoteTotal - kilosAceptados)
+    : form.estado_recepcion === 'RECHAZO_TOTAL'
+      ? cantidadTotal
+      : cantidadRechazadaIngresada
+  const pesoUnitario = Number(form.peso_unitario_kg) || 0
+  const kilosAceptados = Number((cantidadAceptada * pesoUnitario).toFixed(2))
+  const kilosRechazados = Number((cantidadRechazada * pesoUnitario).toFixed(2))
+  const kilosTotalesGuia = Number((kilosAceptados + kilosRechazados).toFixed(2))
+  const rechazoParcialError = form.estado_recepcion !== 'RECHAZO_PARCIAL'
+    ? ''
+    : !Number.isInteger(cantidadTotal) || cantidadTotal <= 0
+      ? 'Ingresa primero el total de unidades de la guía.'
+      : !Number.isInteger(cantidadRechazadaIngresada) || cantidadRechazadaIngresada <= 0
+      ? 'Ingresa una cantidad de unidades rechazadas mayor a 0.'
+      : cantidadRechazadaIngresada >= cantidadTotal
+        ? 'La cantidad rechazada es igual o mayor al total; corresponde usar "Rechazo Total".'
+        : ''
   const kilosUltimasRecepciones = guias.reduce(
-    (totals, guia) => ({
-      aceptados: totals.aceptados + (Number(guia.kilos_teoricos_aceptados) || 0),
-      rechazados: totals.rechazados + (Number(guia.kilos_teoricos_rechazados) || 0),
-    }),
-    { aceptados: 0, rechazados: 0 },
+    (totals, guia) => {
+      const kilos = getKilosGuia(guia)
+      return {
+        aceptados: totals.aceptados + kilos.aceptados,
+        rechazados: totals.rechazados + kilos.rechazados,
+        total: totals.total + kilos.total,
+      }
+    },
+    { aceptados: 0, rechazados: 0, total: 0 },
   )
 
   async function getNextFolio() {
@@ -105,6 +137,7 @@ export default function RecepcionPatio({ user }) {
         estado_recepcion,
         kilos_recibidos,
         kilos_rechazados,
+        kilos_totales_guia,
         estado_patio_rechazo,
         ubicacion_patio_rechazo,
         fecha_retiro_vertedero,
@@ -146,7 +179,7 @@ export default function RecepcionPatio({ user }) {
             .order('razon_social'),
           supabase
             .from('tipos_residuo')
-            .select('id_tipo_residuo, codigo, nombre, peso_teorico_unidad_kg')
+            .select('id_tipo_residuo, codigo, nombre, peso_teorico_unidad_kg, limite_merma_tolerada')
             .neq('codigo', 'EPS-BLOQ')
             .order('nombre'),
           supabase
@@ -171,6 +204,7 @@ export default function RecepcionPatio({ user }) {
             estado_recepcion,
             kilos_recibidos,
             kilos_rechazados,
+            kilos_totales_guia,
             estado_patio_rechazo,
             ubicacion_patio_rechazo,
             fecha_retiro_vertedero,
@@ -211,6 +245,16 @@ export default function RecepcionPatio({ user }) {
 
   function updateForm(event) {
     const { name, value } = event.target
+    if (name === 'id_tipo_residuo') {
+      const tipo = tiposResiduo.find((item) => String(item.id_tipo_residuo) === value)
+      setForm((current) => ({
+        ...current,
+        id_tipo_residuo: value,
+        peso_unitario_kg: Number(tipo?.peso_teorico_unidad_kg || 0),
+      }))
+      return
+    }
+
     setForm((current) => ({
       ...current,
       [name]: ['numero_guia', 'patente_camion'].includes(name) ? value.toUpperCase() : value,
@@ -230,16 +274,16 @@ export default function RecepcionPatio({ user }) {
       setError('Completa la empresa proveedora, patente, guía y tipo de residuo.')
       return
     }
-    if (!Number.isFinite(kilosLoteTotal) || kilosLoteTotal <= 0) {
-      setError('Ingresa los kilos totales inspeccionados del camión (mayor a 0).')
+    if (!Number.isInteger(cantidadTotal) || cantidadTotal <= 0) {
+      setError('Ingresa el total de unidades declaradas en la guía como entero mayor a 0.')
       return
     }
-    if (form.estado_recepcion === 'RECHAZO_PARCIAL' && (
-      !Number.isFinite(Number(form.kilos_recibidos))
-      || Number(form.kilos_recibidos) <= 0
-      || Number(form.kilos_recibidos) >= kilosLoteTotal
-    )) {
-      setError('En un rechazo parcial, los kilos limpios recibidos deben ser mayores a 0 y menores al total del lote.')
+    if (form.estado_recepcion === 'RECHAZO_PARCIAL' && rechazoParcialError) {
+      setError(rechazoParcialError)
+      return
+    }
+    if (!Number.isFinite(pesoUnitario) || pesoUnitario <= 0) {
+      setError('Ingresa un peso unitario promedio mayor a 0 kg.')
       return
     }
     if (form.estado_recepcion !== 'APROBADO' && (
@@ -274,8 +318,9 @@ export default function RecepcionPatio({ user }) {
         observacion_rechazo: form.estado_recepcion === 'APROBADO' ? null : form.observacion_rechazo.trim(),
         notificado_proveedor: false,
         usuario_nombre: user.nombre_completo,
-        cantidad_aceptada: 0,
-        cantidad_rechazada_vertedero: 0,
+        cantidad_aceptada: cantidadAceptada,
+        cantidad_rechazada_vertedero: cantidadRechazada,
+        peso_unitario_kg: pesoUnitario,
         kilos_teoricos_aceptados: kilosAceptados,
         kilos_teoricos_rechazados: kilosRechazados,
       }
@@ -471,7 +516,7 @@ export default function RecepcionPatio({ user }) {
                 {tipoSeleccionado && (
                   <p className="mt-2 flex items-center gap-2 text-sm text-slate-600">
                     <Weight className="h-4 w-4" aria-hidden="true" />
-                    Peso teórico unitario: {formatKg(pesoUnitario)}
+                    Peso unitario utilizado: {formatKg(pesoUnitario)}
                   </p>
                 )}
               </div>
@@ -493,46 +538,86 @@ export default function RecepcionPatio({ user }) {
                 </select>
               </div>
 
-              <div>
-                <label htmlFor="kilos_lote_total" className="mb-2 block text-sm font-semibold">
-                  Kilos Totales Inspeccionados del Camión
-                </label>
-                <input
-                  id="kilos_lote_total"
-                  name="kilos_lote_total"
-                  type="number"
-                  inputMode="decimal"
-                  min="0.01"
-                  step="any"
-                  required
-                  value={form.kilos_lote_total}
-                  onChange={updateForm}
-                  placeholder="0"
-                  className="min-h-14 w-full rounded-xl border border-slate-300 px-4 text-xl font-bold outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/20"
-                />
-              </div>
-
-              {form.estado_recepcion === 'RECHAZO_PARCIAL' && (
+              <div className="grid gap-4 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="kilos_recibidos" className="mb-2 block text-sm font-semibold">
-                    Kilos Limpios Recibidos en Planta
+                  <label htmlFor="cantidad_total" className="mb-2 block text-sm font-semibold">
+                    Unidades totales declaradas en la guía
                   </label>
                   <input
-                    id="kilos_recibidos"
-                    name="kilos_recibidos"
+                    id="cantidad_total"
+                    name="cantidad_total"
                     type="number"
-                    inputMode="decimal"
-                    min="0.01"
-                    max={kilosLoteTotal > 0 ? kilosLoteTotal - 0.01 : undefined}
-                    step="any"
+                    inputMode="numeric"
+                    min="1"
+                    step="1"
                     required
-                    value={form.kilos_recibidos}
+                    value={form.cantidad_total}
                     onChange={updateForm}
-                    placeholder="Kilos aceptados"
+                    placeholder="0"
                     className="min-h-14 w-full rounded-xl border border-slate-300 px-4 text-xl font-bold outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/20"
                   />
                 </div>
-              )}
+                {form.estado_recepcion === 'RECHAZO_PARCIAL' ? (
+                  <div>
+                    <label htmlFor="cantidad_rechazada_vertedero" className="mb-2 block text-sm font-semibold">
+                      Unidades que vienen malas
+                    </label>
+                    <input
+                      id="cantidad_rechazada_vertedero"
+                      name="cantidad_rechazada_vertedero"
+                      type="number"
+                      inputMode="numeric"
+                      min="1"
+                      max={cantidadTotal > 1 ? cantidadTotal - 1 : undefined}
+                      step="1"
+                      required
+                      value={form.cantidad_rechazada_vertedero}
+                      onChange={updateForm}
+                      placeholder="0"
+                      aria-invalid={Boolean(rechazoParcialError)}
+                      aria-describedby={rechazoParcialError ? 'cantidad_rechazada_error' : undefined}
+                      className="min-h-14 w-full rounded-xl border border-slate-300 px-4 text-xl font-bold outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/20"
+                    />
+                    {rechazoParcialError && (
+                      <p id="cantidad_rechazada_error" role="alert" className="mt-2 text-sm font-semibold text-red-800">
+                        {rechazoParcialError}
+                      </p>
+                    )}
+                    <p className="mt-2 text-sm text-slate-600">
+                      Unidades aceptadas calculadas: {cantidadAceptada}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-slate-50 p-4 text-sm text-slate-700">
+                    Unidades aceptadas: <strong>{cantidadAceptada}</strong>
+                    <span className="mx-2">·</span>
+                    Unidades rechazadas: <strong>{cantidadRechazada}</strong>
+                  </div>
+                )}
+                <div>
+                  <label htmlFor="peso_unitario_kg" className="mb-2 block text-sm font-semibold">
+                    Peso promedio por unidad (kg)
+                  </label>
+                  <input
+                    id="peso_unitario_kg"
+                    name="peso_unitario_kg"
+                    type="number"
+                    inputMode="decimal"
+                    min="0.001"
+                    step="any"
+                    required
+                    value={form.peso_unitario_kg}
+                    onChange={updateForm}
+                    placeholder="0"
+                    className="min-h-14 w-full rounded-xl border border-slate-300 px-4 text-xl font-bold outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/20"
+                  />
+                  {tipoSeleccionado && (
+                    <p className="mt-2 text-sm text-slate-600">
+                      Peso teórico de referencia: {formatKg(Number(tipoSeleccionado.peso_teorico_unidad_kg) || 0)}
+                    </p>
+                  )}
+                </div>
+              </div>
 
               {form.estado_recepcion !== 'APROBADO' && (
                 <section className="space-y-4 rounded-xl border border-amber-300 bg-amber-50 p-4">
@@ -616,14 +701,24 @@ export default function RecepcionPatio({ user }) {
                 </p>
               )}
 
-              <div className="grid gap-3 rounded-xl bg-slate-50 p-4 sm:grid-cols-2">
-                <div className="rounded-lg bg-white p-3">
-                  <p className="text-sm text-slate-600">Kilos recibidos para patio/molino</p>
-                  <p className="mt-1 text-xl font-bold text-emerald-800">{formatKg(kilosAceptados)}</p>
-                </div>
-                <div className="rounded-lg bg-white p-3">
-                  <p className="text-sm text-slate-600">Kilos rechazados en cuarentena</p>
-                  <p className="mt-1 text-xl font-bold text-red-800">{formatKg(kilosRechazados)}</p>
+              <div className="rounded-xl border-2 border-emerald-300 bg-emerald-50 p-4">
+                <h3 className="mb-3 font-bold text-emerald-950">Resumen calculado antes de guardar</h3>
+                <p className="mb-3 text-center text-base font-bold text-emerald-950">
+                  Aceptados: {formatKg(kilosAceptados)} + Rechazados: {formatKg(kilosRechazados)} = Total Guía: {formatKg(kilosTotalesGuia)}
+                </p>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="rounded-lg bg-white p-3">
+                    <p className="text-sm text-slate-600">Kilos Aceptados</p>
+                    <p className="mt-1 text-xl font-bold text-emerald-800">{formatKg(kilosAceptados)}</p>
+                  </div>
+                  <div className="rounded-lg bg-white p-3">
+                    <p className="text-sm text-slate-600">Kilos Rechazados</p>
+                    <p className="mt-1 text-xl font-bold text-red-800">{formatKg(kilosRechazados)}</p>
+                  </div>
+                  <div className="rounded-lg bg-emerald-800 p-3 text-white">
+                    <p className="text-sm text-emerald-100">Total Guía (kg)</p>
+                    <p className="mt-1 text-xl font-bold">{formatKg(kilosTotalesGuia)}</p>
+                  </div>
                 </div>
               </div>
 
@@ -659,7 +754,7 @@ export default function RecepcionPatio({ user }) {
             </p>
           ) : (
             <>
-              <div className="mb-4 grid gap-3 sm:grid-cols-2">
+              <div className="mb-4 grid gap-3 sm:grid-cols-3">
                 <article className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
                   <p className="text-sm font-bold text-emerald-900">Kilos recibidos y aceptados · últimas 5 guías</p>
                   <p className="mt-1 text-2xl font-black text-emerald-950">{formatKg(kilosUltimasRecepciones.aceptados)}</p>
@@ -668,53 +763,72 @@ export default function RecepcionPatio({ user }) {
                   <p className="text-sm font-bold text-slate-700">Kilos rechazados · últimas 5 guías</p>
                   <p className="mt-1 text-2xl font-black text-slate-900">{formatKg(kilosUltimasRecepciones.rechazados)}</p>
                 </article>
+                <article className="rounded-xl border border-sky-200 bg-sky-50 p-4">
+                  <p className="text-sm font-bold text-sky-900">Total Guía · últimas 5 guías</p>
+                  <p className="mt-1 text-2xl font-black text-sky-950">{formatKg(kilosUltimasRecepciones.total)}</p>
+                </article>
               </div>
-              <ul className="divide-y divide-slate-200">
-                {guias.map((guia) => (
-                  <li key={guia.id_recepcion} className="py-4 first:pt-0 last:pb-0">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold uppercase text-slate-500">Folio Interno</p>
-                        <p className="truncate font-bold text-emerald-900">{guia.folio_interno}</p>
-                        <p className="mt-2 text-xs font-semibold uppercase text-slate-500">Guía Camión</p>
-                        <p className="truncate font-semibold">{guia.numero_guia}</p>
-                        <p className="mt-1 text-sm text-slate-600">
-                          Patente: <strong>{guia.patente_camion || 'No informada'}</strong>
-                        </p>
-                        <p className="mt-1 text-sm text-slate-600">
-                          {guia.proveedores?.razon_social ?? 'Proveedor'}
-                        </p>
-                        <span className={`mt-2 inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${
-                          guia.estado_recepcion === 'RECHAZO_TOTAL'
-                            ? 'bg-red-100 text-red-900'
-                            : guia.estado_recepcion === 'RECHAZO_PARCIAL'
-                              ? 'bg-amber-100 text-amber-950'
-                              : 'bg-emerald-100 text-emerald-900'
-                        }`}>
-                          {guia.estado_recepcion || 'APROBADO'}
-                        </span>
-                        {guia.motivo_rechazo && (
-                          <p className="mt-2 text-sm text-red-800">
-                            {guia.motivo_rechazo}: {guia.observacion_rechazo}
-                          </p>
-                        )}
-                        <p className="text-sm text-slate-600">
-                          {guia.tipos_residuo?.codigo} · {guia.tipos_residuo?.nombre}
-                        </p>
-                      </div>
-                      <div className="shrink-0 text-right">
-                        <p className="text-xs font-semibold uppercase text-emerald-800">Acopio aceptado</p>
-                        <p className="text-xl font-black text-emerald-900">
-                          {formatKg(Number(guia.kilos_recibidos ?? guia.kilos_teoricos_aceptados) || 0)}
-                        </p>
-                        <p className="mt-2 font-semibold">
-                          Rechazados en cuarentena: {formatKg(Number(guia.kilos_rechazados ?? guia.kilos_teoricos_rechazados) || 0)}
-                        </p>
-                      </div>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[760px] border-collapse text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-300 text-xs uppercase text-slate-500">
+                      <th className="px-3 py-3 font-semibold">Folio / Guía</th>
+                      <th className="px-3 py-3 font-semibold">Proveedor / Residuo</th>
+                      <th className="px-3 py-3 font-semibold">Estado</th>
+                      <th className="px-3 py-3 text-right font-semibold">Kilos Aceptados</th>
+                      <th className="px-3 py-3 text-right font-semibold">Kilos Rechazados</th>
+                      <th className="px-3 py-3 text-right font-semibold">Total Guía (kg)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {guias.map((guia) => {
+                      const kilos = getKilosGuia(guia)
+                      return (
+                        <tr key={guia.id_recepcion} className="align-top">
+                          <td className="px-3 py-4">
+                            <p className="font-bold text-emerald-900">{guia.folio_interno}</p>
+                            <p className="mt-1 font-semibold">{guia.numero_guia}</p>
+                            <p className="text-xs text-slate-500">Patente: {guia.patente_camion || 'No informada'}</p>
+                          </td>
+                          <td className="px-3 py-4">
+                            <p className="font-semibold">{guia.proveedores?.razon_social ?? 'Proveedor'}</p>
+                            <p className="text-xs text-slate-600">
+                              {guia.tipos_residuo?.codigo} · {guia.tipos_residuo?.nombre}
+                            </p>
+                            {guia.motivo_rechazo && (
+                              <p className="mt-1 max-w-xs text-xs text-red-800">
+                                {guia.motivo_rechazo}: {guia.observacion_rechazo}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-3 py-4">
+                            <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${
+                              guia.estado_recepcion === 'RECHAZO_TOTAL'
+                                ? 'bg-red-100 text-red-900'
+                                : guia.estado_recepcion === 'RECHAZO_PARCIAL'
+                                  ? 'bg-amber-100 text-amber-950'
+                                  : 'bg-emerald-100 text-emerald-900'
+                            }`}>
+                              {guia.estado_recepcion || 'APROBADO'}
+                            </span>
+                          </td>
+                          <td className="px-3 py-4 text-right font-semibold text-emerald-900">{formatKg(kilos.aceptados)}</td>
+                          <td className="px-3 py-4 text-right font-semibold text-red-800">{formatKg(kilos.rechazados)}</td>
+                          <td className="px-3 py-4 text-right font-bold text-slate-900">{formatKg(kilos.total)}</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t-2 border-slate-400 bg-slate-100 font-bold">
+                      <th scope="row" colSpan="3" className="px-3 py-3 text-right">Totales últimas 5 guías</th>
+                      <td className="px-3 py-3 text-right text-emerald-900">{formatKg(kilosUltimasRecepciones.aceptados)}</td>
+                      <td className="px-3 py-3 text-right text-red-800">{formatKg(kilosUltimasRecepciones.rechazados)}</td>
+                      <td className="px-3 py-3 text-right">{formatKg(kilosUltimasRecepciones.total)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
             </>
           )}
         </section>
