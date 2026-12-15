@@ -303,12 +303,27 @@ export default function MolinoScrap({ user }) {
           (decodedText) => {
             if (!active || handled) return
             handled = true
-            const code = decodedText.trim().toUpperCase()
-            const bin = bins.find((item) => item.codigo_qr.toUpperCase() === code)
+            let code = decodedText.trim()
+            if (/https?:\/\//i.test(code) || /[?&]bin=/i.test(code)) {
+              const binParameter = code.match(/[?&]bin=([^&]+)/i)
+              if (binParameter) {
+                try {
+                  code = decodeURIComponent(binParameter[1].replace(/\+/g, ' '))
+                } catch {
+                  code = ''
+                }
+              } else {
+                code = ''
+              }
+            }
+            code = code.trim().toUpperCase()
+            const bin = bins.find(
+              (item) => String(item.codigo_qr ?? '').toUpperCase() === code,
+            )
 
             setScanning(false)
             if (!bin) {
-              setError(`El código ${code} no corresponde a un bin disponible para pesar.`)
+              setError(`El código ${code || decodedText.trim()} no corresponde a un bin disponible para pesar.`)
               return
             }
 
